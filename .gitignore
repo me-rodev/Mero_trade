@@ -1,0 +1,18 @@
+# Secrets & Environment Variables (NEVER COMMIT)
+.env
+*.env.local
+
+# Python Virtual Environment & Cache
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Raw Market Data, Live MT5 Bridge Queue & Local Runtime Artifacts
+data/raw/
+data/mt5_bridge/
+reports/*.json
+*.log
