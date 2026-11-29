@@ -3,6 +3,7 @@
 import json
 import os
 import time
+import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
@@ -38,6 +39,13 @@ class TelegramSignalBot:
         stop_dist = abs(sig.entry_price - sig.stop_loss)
         tp_dist = abs(sig.take_profit - sig.entry_price)
         rr_ratio = (tp_dist / stop_dist) if stop_dist > 0 else 0.0
+        h4_str = "BULL ↑" if sig.h4_trend == 1 else ("BEAR ↓" if sig.h4_trend == -1 else "RANGE ↔")
+        tier_label = "A+ (0.50% Risk)" if sig.conviction_tier == "A_PLUS" else "STANDARD (0.25% Risk)"
+        tp_line = (
+            f"<b>TP-Hit Prob / Exp R:</b> <code>{sig.tp_hit_prob:.1%}</code> | <code>{sig.expected_r:+.2f}R</code>\n"
+            if sig.tp_hit_prob > 0.0
+            else ""
+        )
 
         return (
             f"<b>📊 MERO TRADE AI SIGNAL [{timeframe}]</b>\n"
@@ -45,8 +53,10 @@ class TelegramSignalBot:
             f"<b>Instrument:</b> <code>{sig.symbol}</code>\n"
             f"<b>Action:</b> {side_emoji} ({decision.mode.value})\n"
             f"<b>Strategy / Model:</b> <code>{sig.strategy_id}</code>\n"
+            f"<b>H4 Bias:</b> <code>{h4_str}</code> | <b>Tier:</b> <code>{tier_label}</code>\n"
             f"<b>Market Regime:</b> <code>{sig.regime_label}</code>\n"
             f"<b>Calibrated Confidence:</b> <b>{sig.confidence:.1%}</b>\n"
+            f"{tp_line}"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"<b>Entry Price:</b> <code>{sig.entry_price}</code>\n"
             f"<b>Stop Loss (SL):</b> <code>{sig.stop_loss}</code>\n"
@@ -54,6 +64,7 @@ class TelegramSignalBot:
             f"<b>Reward / Risk:</b> <code>1 : {rr_ratio:.2f}</code>\n"
             f"<b>Position Size:</b> <code>{decision.position_size_units} lots</code> "
             f"(Risk: <code>${decision.risk_amount_currency:.2f}</code>)\n"
+            f"<b>Trade Mgmt:</b> <code>BE @ +1.0R | Trail @ +1.3R | 45m TTL</code>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"<b>Order ID:</b> <code>{order_record['order_id']}</code>\n"
             f"<b>Status:</b> <code>{order_record['status']}</code>"
@@ -118,12 +129,28 @@ class TelegramSignalBot:
             if reply_markup.get("inline_keyboard"):
                 tg_msg["reply_markup"] = reply_markup
             req_body = json.dumps(tg_msg).encode("utf-8")
-            req = urllib.request.Request(url, data=req_body, headers={"Content-Type": "application/json"})
-            try:
-                with urllib.request.urlopen(req, timeout=8) as resp:
-                    payload["delivered_live_telegram"] = resp.status == 200
-            except Exception as exc:
-                payload["delivery_error"] = str(exc)
+            for attempt, backoff in enumerate((0.6, 1.5, 0.0)):
+                req = urllib.request.Request(url, data=req_body, headers={"Content-Type": "application/json"})
+                try:
+                    with urllib.request.urlopen(req, timeout=8) as resp:
+                        payload["delivered_live_telegram"] = resp.status == 200
+                        payload.pop("delivery_error", None)
+                        break
+                except urllib.error.HTTPError as exc:
+                    payload["delivery_error"] = str(exc)
+                    if exc.code == 429 and backoff > 0.0:
+                        time.sleep(backoff)
+                        continue
+                    break
+                except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                    payload["delivery_error"] = str(exc)
+                    if backoff > 0.0:
+                        time.sleep(backoff)
+                        continue
+                    break
+                except Exception as exc:
+                    payload["delivery_error"] = str(exc)
+                    break
 
         self.messages_sent.append(payload)
         self._persist_outbox()

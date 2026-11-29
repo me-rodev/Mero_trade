@@ -508,7 +508,7 @@ except ImportError:
             self.base_log_odds_ = math.log(p_mean / (1.0 - p_mean))
 
             # Precompute 15 quantile thresholds per feature for fast histogram splitting
-            quantiles = np.linspace(10, 90, 9)
+            quantiles = np.linspace(6, 94, 15)
             thresholds_per_feat = [np.unique(np.percentile(X_tr[:, j], quantiles)) for j in range(X_tr.shape[1])]
 
             raw_tr = np.full(len(X_tr), self.base_log_odds_, dtype=float)
@@ -613,8 +613,14 @@ except ImportError:
             best_b = [b.copy() for b in self.biases_]
             no_improve = 0
 
+            beta1, beta2, eps = 0.9, 0.999, 1e-8
+            m_w = [np.zeros_like(w) for w in self.weights_]
+            v_w = [np.zeros_like(w) for w in self.weights_]
+            m_b = [np.zeros_like(b) for b in self.biases_]
+            v_b = [np.zeros_like(b) for b in self.biases_]
+
             n_train = len(X_tr)
-            for _ in range(min(self.max_iter, 80)):
+            for step_idx in range(1, min(self.max_iter, 100) + 1):
                 acts, p = self._forward(X_tr)
                 dz3 = ((p - y_tr) / n_train)[:, None]
                 dw2 = acts[2].T @ dz3 + (self.alpha / n_train) * self.weights_[2]
@@ -629,8 +635,17 @@ except ImportError:
                 db0 = np.sum(dh1, axis=0)
 
                 for idx, (dw, db) in enumerate([(dw0, db0), (dw1, db1), (dw2, db2)]):
-                    self.weights_[idx] -= self.lr * 5.0 * dw
-                    self.biases_[idx] -= self.lr * 5.0 * db
+                    m_w[idx] = beta1 * m_w[idx] + (1.0 - beta1) * dw
+                    v_w[idx] = beta2 * v_w[idx] + (1.0 - beta2) * (dw * dw)
+                    mw_hat = m_w[idx] / (1.0 - beta1**step_idx)
+                    vw_hat = v_w[idx] / (1.0 - beta2**step_idx)
+                    self.weights_[idx] -= self.lr * mw_hat / (np.sqrt(vw_hat) + eps)
+
+                    m_b[idx] = beta1 * m_b[idx] + (1.0 - beta1) * db
+                    v_b[idx] = beta2 * v_b[idx] + (1.0 - beta2) * (db * db)
+                    mb_hat = m_b[idx] / (1.0 - beta1**step_idx)
+                    vb_hat = v_b[idx] / (1.0 - beta2**step_idx)
+                    self.biases_[idx] -= self.lr * mb_hat / (np.sqrt(vb_hat) + eps)
 
                 _, p_va = self._forward(X_va)
                 va_loss = -float(np.mean(y_va * np.log(p_va + 1e-12) + (1.0 - y_va) * np.log(1.0 - p_va + 1e-12)))
@@ -651,3 +666,58 @@ except ImportError:
         def predict_proba(self, X: np.ndarray) -> np.ndarray:
             _, p1 = self._forward(X)
             return np.column_stack([1.0 - p1, p1])
+
+
+class PlattCalibrator:
+    """Validation-fit Platt logistic probability calibrator over log-odds."""
+
+    def __init__(self, reg_lambda: float = 1.0) -> None:
+        self.reg_lambda = reg_lambda
+        self.coef_: float = 1.0
+        self.intercept_: float = 0.0
+        self.is_identity_: bool = True
+
+    def fit(self, probs: np.ndarray, y_true: np.ndarray) -> "PlattCalibrator":
+        p = np.clip(np.asarray(probs, dtype=float), 1e-4, 1.0 - 1e-4)
+        y = np.asarray(y_true, dtype=float)
+        if len(p) < 20 or len(np.unique(y)) < 2:
+            self.coef_ = 1.0
+            self.intercept_ = 0.0
+            self.is_identity_ = True
+            return self
+
+        logits = np.log(p / (1.0 - p))
+        w = 1.0
+        b = 0.0
+        for _ in range(25):
+            z = np.clip(w * logits + b, -20.0, 20.0)
+            pred = 1.0 / (1.0 + np.exp(-z))
+            err = pred - y
+            wt = np.maximum(pred * (1.0 - pred), 1e-6)
+            g_w = float(np.dot(err, logits)) + self.reg_lambda * (w - 1.0)
+            g_b = float(np.sum(err)) + 0.1 * self.reg_lambda * b
+            h_ww = float(np.dot(wt, logits * logits)) + self.reg_lambda
+            h_wb = float(np.dot(wt, logits))
+            h_bb = float(np.sum(wt)) + 0.1 * self.reg_lambda
+            det = h_ww * h_bb - h_wb * h_wb
+            if abs(det) < 1e-12:
+                break
+            dw = (h_bb * g_w - h_wb * g_b) / det
+            db = (-h_wb * g_w + h_ww * g_b) / det
+            w = max(0.05, min(5.0, w - dw))
+            b = max(-5.0, min(5.0, b - db))
+            if abs(dw) + abs(db) < 1e-6:
+                break
+
+        self.coef_ = float(w)
+        self.intercept_ = float(b)
+        self.is_identity_ = False
+        return self
+
+    def transform(self, probs: np.ndarray) -> np.ndarray:
+        p = np.clip(np.asarray(probs, dtype=float), 1e-4, 1.0 - 1e-4)
+        if self.is_identity_:
+            return p
+        logits = np.log(p / (1.0 - p))
+        z = np.clip(self.coef_ * logits + self.intercept_, -20.0, 20.0)
+        return np.clip(1.0 / (1.0 + np.exp(-z)), 1e-4, 1.0 - 1e-4)

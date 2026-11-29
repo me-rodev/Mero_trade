@@ -5,13 +5,30 @@ from enum import Enum
 import math
 from typing import Dict, List, Optional
 
-from mero_trade.config import ALL_INSTRUMENTS, RiskConfig
+from mero_trade.config import ALL_INSTRUMENTS, RiskConfig, USD_CORRELATED_SYMBOLS
 
 
 class ExecutionMode(str, Enum):
     SIGNAL_ONLY = "SIGNAL_ONLY"
     SEMI_AUTO = "SEMI_AUTO"
     FULL_AUTO = "FULL_AUTO"
+
+
+@dataclass
+class LiveSymbolSpec:
+    """Live MT5 symbol pricing and contract specification snapshot exported by the bridge EA."""
+
+    symbol: str
+    bid: float
+    ask: float
+    spread_points: float
+    point: float
+    tick_value: float
+    tick_size: float
+    contract_size: float
+    min_lot: float
+    lot_step: float
+    max_lot: float
 
 
 @dataclass
@@ -27,6 +44,11 @@ class TradeSignal:
     strategy_id: str
     regime_label: str = "regime_0"
     notes: str = ""
+    conviction_tier: str = "A_PLUS"
+    atr: float = 0.0
+    h4_trend: int = 0
+    tp_hit_prob: float = 0.0
+    expected_r: float = 0.0
 
 
 @dataclass
@@ -50,6 +72,7 @@ class AccountState:
     peak_equity: float = 10_000.0
     daily_start_equity: float = 10_000.0
     open_positions: Dict[str, TradeSignal] = field(default_factory=dict)
+    open_risk_by_symbol: Dict[str, float] = field(default_factory=dict)
     kill_switch_engaged: bool = False
 
 
@@ -59,118 +82,151 @@ class RiskManager:
     def __init__(self, config: Optional[RiskConfig] = None) -> None:
         self.config = config or RiskConfig()
 
+    def _reject(self, mode: ExecutionMode, signal: TradeSignal, reason: str) -> OrderDecision:
+        return OrderDecision(
+            approved=False,
+            mode=mode,
+            reason=reason,
+            position_size_units=0.0,
+            risk_amount_currency=0.0,
+            signal=signal,
+        )
+
     def evaluate_signal(
         self,
         signal: TradeSignal,
         state: AccountState,
         mode: ExecutionMode = ExecutionMode.SIGNAL_ONLY,
+        live_spec: Optional[LiveSymbolSpec] = None,
+        cooldown_reason: Optional[str] = None,
     ) -> OrderDecision:
-        """Validate a trade signal against account circuit breakers and compute position size."""
+        """Validate a trade signal against account/portfolio guardrails and compute position size."""
         if state.kill_switch_engaged:
-            return OrderDecision(
-                approved=False,
-                mode=mode,
-                reason="REJECTED: Kill switch is engaged.",
-                position_size_units=0.0,
-                risk_amount_currency=0.0,
-                signal=signal,
+            return self._reject(mode, signal, "REJECTED: Kill switch is engaged.")
+
+        if cooldown_reason:
+            return self._reject(
+                mode,
+                signal,
+                f"REJECTED: Strategy cooldown active for {signal.symbol}/{signal.strategy_id} ({cooldown_reason}).",
             )
 
         # 1. Max drawdown circuit breaker check
         drawdown_pct = (state.peak_equity - state.current_equity) / max(state.peak_equity, 1e-9)
         if drawdown_pct >= self.config.max_drawdown_breaker_pct:
-            return OrderDecision(
-                approved=False,
-                mode=mode,
-                reason=f"REJECTED: Max drawdown circuit breaker triggered ({drawdown_pct:.2%} >= {self.config.max_drawdown_breaker_pct:.2%}).",
-                position_size_units=0.0,
-                risk_amount_currency=0.0,
-                signal=signal,
+            return self._reject(
+                mode,
+                signal,
+                f"REJECTED: Max drawdown circuit breaker triggered ({drawdown_pct:.2%} >= {self.config.max_drawdown_breaker_pct:.2%}).",
             )
 
         # 2. Daily loss limit check
         daily_loss_pct = (state.daily_start_equity - state.current_equity) / max(state.daily_start_equity, 1e-9)
         if daily_loss_pct >= self.config.daily_loss_limit_pct:
-            return OrderDecision(
-                approved=False,
-                mode=mode,
-                reason=f"REJECTED: Daily loss limit reached ({daily_loss_pct:.2%} >= {self.config.daily_loss_limit_pct:.2%}).",
-                position_size_units=0.0,
-                risk_amount_currency=0.0,
-                signal=signal,
+            return self._reject(
+                mode,
+                signal,
+                f"REJECTED: Daily loss limit reached ({daily_loss_pct:.2%} >= {self.config.daily_loss_limit_pct:.2%}).",
             )
 
         # 3. Max concurrent open positions check
         if len(state.open_positions) >= self.config.max_open_positions:
-            return OrderDecision(
-                approved=False,
-                mode=mode,
-                reason=f"REJECTED: Max open positions reached ({len(state.open_positions)}/{self.config.max_open_positions}).",
-                position_size_units=0.0,
-                risk_amount_currency=0.0,
-                signal=signal,
+            return self._reject(
+                mode,
+                signal,
+                f"REJECTED: Max open positions reached ({len(state.open_positions)}/{self.config.max_open_positions}).",
             )
 
         # 4. Duplicate symbol exposure check
         if signal.symbol in state.open_positions:
-            return OrderDecision(
-                approved=False,
-                mode=mode,
-                reason=f"REJECTED: Position already open for {signal.symbol}.",
-                position_size_units=0.0,
-                risk_amount_currency=0.0,
-                signal=signal,
+            return self._reject(mode, signal, f"REJECTED: Position already open for {signal.symbol}.")
+
+        # 5. Counter-spike gap protection for Jump-Drift synthetic indices
+        is_counter_spike = (signal.symbol == "CRASH500" and signal.direction == 1) or (
+            signal.symbol == "BOOM500" and signal.direction == -1
+        )
+        if not self.config.allow_counter_spike and is_counter_spike:
+            return self._reject(
+                mode,
+                signal,
+                f"REJECTED: Counter-spike trade blocked ({signal.symbol} dir={signal.direction:+d}) to prevent SL gap slippage.",
             )
 
-        # 5. Model confidence threshold check
+        # 6. USD directional correlation cap
+        if signal.symbol in USD_CORRELATED_SYMBOLS:
+            same_dir_usd = sum(
+                1
+                for sym, pos in state.open_positions.items()
+                if sym in USD_CORRELATED_SYMBOLS and sym != signal.symbol and pos.direction == signal.direction
+            )
+            if same_dir_usd >= self.config.max_correlated_usd_positions:
+                return self._reject(
+                    mode,
+                    signal,
+                    f"REJECTED: USD correlation cap reached ({same_dir_usd}/{self.config.max_correlated_usd_positions} same-direction USD trades open).",
+                )
+
+        # 7. Model confidence threshold check
         if signal.confidence < self.config.min_confidence_threshold:
-            return OrderDecision(
-                approved=False,
-                mode=mode,
-                reason=f"REJECTED: Signal confidence {signal.confidence:.3f} below threshold {self.config.min_confidence_threshold:.3f}.",
-                position_size_units=0.0,
-                risk_amount_currency=0.0,
-                signal=signal,
+            return self._reject(
+                mode,
+                signal,
+                f"REJECTED: Signal confidence {signal.confidence:.3f} below threshold {self.config.min_confidence_threshold:.3f}.",
             )
 
-        # 6. Stop distance validation and position sizing
+        # 8. Stop distance validation & live spread spike check
         stop_dist = abs(signal.entry_price - signal.stop_loss)
         if stop_dist <= 0:
-            return OrderDecision(
-                approved=False,
-                mode=mode,
-                reason="REJECTED: Invalid zero stop-loss distance.",
-                position_size_units=0.0,
-                risk_amount_currency=0.0,
-                signal=signal,
-            )
+            return self._reject(mode, signal, "REJECTED: Invalid zero stop-loss distance.")
 
         if signal.direction == 1 and signal.stop_loss >= signal.entry_price:
-            return OrderDecision(
-                approved=False,
-                mode=mode,
-                reason="REJECTED: Long signal must have stop_loss < entry_price.",
-                position_size_units=0.0,
-                risk_amount_currency=0.0,
-                signal=signal,
-            )
+            return self._reject(mode, signal, "REJECTED: Long signal must have stop_loss < entry_price.")
         if signal.direction == -1 and signal.stop_loss <= signal.entry_price:
-            return OrderDecision(
-                approved=False,
-                mode=mode,
-                reason="REJECTED: Short signal must have stop_loss > entry_price.",
-                position_size_units=0.0,
-                risk_amount_currency=0.0,
-                signal=signal,
-            )
+            return self._reject(mode, signal, "REJECTED: Short signal must have stop_loss > entry_price.")
 
-        risk_pct = min(self.config.risk_per_trade_pct, self.config.max_risk_per_trade_pct)
-        risk_amount = round(state.current_equity * risk_pct, 2)
+        if live_spec is not None and live_spec.spread_points > 0.0:
+            spread_ratio = live_spec.spread_points / stop_dist
+            if spread_ratio > self.config.max_spread_to_sl_ratio:
+                return self._reject(
+                    mode,
+                    signal,
+                    f"REJECTED: Spread spike guard ({spread_ratio:.1%} > {self.config.max_spread_to_sl_ratio:.1%} of SL distance).",
+                )
 
+        # 9. Conviction-tiered risk & portfolio heat cap
+        base_pct = (
+            self.config.standard_risk_per_trade_pct
+            if signal.conviction_tier == "STANDARD"
+            else self.config.risk_per_trade_pct
+        )
+        risk_pct = min(base_pct, self.config.max_risk_per_trade_pct)
+        planned_risk = round(state.current_equity * risk_pct, 2)
+
+        used_heat = sum(float(v) for k, v in state.open_risk_by_symbol.items() if k in state.open_positions)
+        if used_heat > 0.0:
+            max_heat = state.current_equity * self.config.max_portfolio_heat_pct
+            remaining_heat = round(max_heat - used_heat, 2)
+            if remaining_heat < max(state.current_equity * 0.001, 1.0):
+                return self._reject(
+                    mode,
+                    signal,
+                    f"REJECTED: Portfolio heat cap reached (${used_heat:.2f}/${max_heat:.2f}).",
+                )
+            risk_amount = min(planned_risk, remaining_heat)
+        else:
+            risk_amount = planned_risk
+
+        # 10. Lot sizing using live MT5 tick value when available, else static config spec
         spec = ALL_INSTRUMENTS.get(signal.symbol)
-        if spec is not None:
+        if live_spec is not None and live_spec.tick_value > 0.0 and live_spec.tick_size > 0.0:
+            value_per_point = live_spec.tick_value / live_spec.tick_size
+            raw_lots = risk_amount / max(stop_dist * value_per_point, 1e-12)
+            step = max(live_spec.lot_step, 1e-4)
+            stepped_lots = math.floor((raw_lots / step) + 1e-9) * step
+            units = round(min(live_spec.max_lot, max(live_spec.min_lot, stepped_lots)), 4)
+        elif spec is not None:
             raw_lots = risk_amount / max(stop_dist * spec.contract_size, 1e-12)
-            stepped_lots = math.floor(raw_lots / spec.lot_step) * spec.lot_step
+            stepped_lots = math.floor((raw_lots / spec.lot_step) + 1e-9) * spec.lot_step
             units = round(min(spec.max_lot, max(spec.min_lot, stepped_lots)), 4)
         else:
             units = round(risk_amount / stop_dist, 4)
@@ -178,7 +234,10 @@ class RiskManager:
         return OrderDecision(
             approved=True,
             mode=mode,
-            reason=f"APPROVED ({mode.value}): Risking {risk_pct:.2%} ({risk_amount:.2f}) with stop distance {stop_dist:.5f} ({units} lots).",
+            reason=(
+                f"APPROVED ({mode.value}, {signal.conviction_tier}): Risking {risk_pct:.2%} "
+                f"(${risk_amount:.2f}) with stop distance {stop_dist:.5f} ({units} lots)."
+            ),
             position_size_units=units,
             risk_amount_currency=risk_amount,
             signal=signal,

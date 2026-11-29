@@ -1,4 +1,4 @@
-"""Automated Higher-Timeframe (H1) AI & Rule-Based Live Scanner with non-repainting closed-bar inference."""
+"""Automated Multi-Timeframe (H4+H1) Walk-Forward Triple-Barrier AI & Strategy Scanner."""
 
 from dataclasses import dataclass, field
 import time
@@ -8,22 +8,39 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
-from mero_trade.config import ALL_INSTRUMENTS, DEFAULT_LIVE_PORTFOLIO, MT5_BRIDGE_DIR, RAW_DATA_DIR
+from mero_trade.config import (
+    ALL_INSTRUMENTS,
+    DEFAULT_LIVE_PORTFOLIO,
+    FINANCIAL_SESSION_HOURS_UTC,
+    InstrumentSpec,
+    MT5_BRIDGE_DIR,
+    RAW_DATA_DIR,
+    RiskConfig,
+)
 from mero_trade.data.deriv_client import validate_and_clean_candles
 from mero_trade.data.mt5_client import generate_higher_timeframe_data, get_mt5_common_files_dir
 from mero_trade.execution.risk import TradeSignal
 from mero_trade.ml.compat import (
+    DummyClassifier,
     HistGradientBoostingClassifier,
     KMeans,
     LogisticRegression,
     MLPClassifier,
+    PlattCalibrator,
     SimpleImputer,
     StandardScaler,
     roc_auc_score,
     silhouette_score,
 )
-from mero_trade.ml.pipeline import FEATURE_COLUMNS, build_feature_table, chronological_split, compute_rsi
+from mero_trade.ml.pipeline import (
+    FEATURE_COLUMNS,
+    build_feature_table,
+    chronological_split,
+    compute_feature_frame,
+)
 
+# Backwards compatibility alias for direct imports
+compute_causal_features_live = compute_feature_frame
 
 PREFERRED_STRATEGY_BY_SYMBOL: Dict[str, Tuple[str, str]] = {
     "EURUSD": ("S1_Trend_Breakout", "S2_Trend_Pullback"),
@@ -32,13 +49,13 @@ PREFERRED_STRATEGY_BY_SYMBOL: Dict[str, Tuple[str, str]] = {
     "BOOM500": ("S5_Streak_Spike_Catcher", "S2_Trend_Pullback"),
     "R_100": ("S5_Streak_Spike_Catcher", "S4_Mean_Reversion_BB_RSI"),
     "CRASH500": ("S4_Mean_Reversion_BB_RSI", "S1_Trend_Breakout"),
-    "stpRNG": ("AI_WalkForward", "S4_Mean_Reversion_BB_RSI"),
+    "stpRNG": ("S4_Mean_Reversion_BB_RSI", "S5_Streak_Spike_Catcher"),
 }
 
 
 @dataclass
 class LiveSignalCandidate:
-    """Output of scanning a single symbol on its latest closed H1 bar."""
+    """Output of scanning a single symbol across H4 context and the latest closed H1 bar."""
 
     symbol: str
     timeframe: str
@@ -55,82 +72,27 @@ class LiveSignalCandidate:
     rule_votes: Dict[str, int] = field(default_factory=dict)
     data_source: str = "deriv_mt5_ea_bridge_live"
     notes: str = ""
-
-
-def compute_causal_features_live(df_candles: pd.DataFrame) -> pd.DataFrame:
-    """Compute the exact 17 causal features from mero_trade.ml.pipeline plus atr_14 without dropping tail rows."""
-    df = df_candles.copy().sort_values("epoch").drop_duplicates(subset=["epoch"]).reset_index(drop=True)
-    close = df["close"].astype(float)
-    high = df["high"].astype(float)
-    low = df["low"].astype(float)
-    open_p = df["open"].astype(float)
-
-    log_ret = np.log(close / close.shift(1))
-    df["ret_1"] = log_ret
-    df["ret_2"] = np.log(close / close.shift(2))
-    df["ret_3"] = np.log(close / close.shift(3))
-    df["ret_5"] = np.log(close / close.shift(5))
-    df["ret_10"] = np.log(close / close.shift(10))
-    df["ret_20"] = np.log(close / close.shift(20))
-
-    df["vol_5"] = log_ret.rolling(5).std()
-    df["vol_20"] = log_ret.rolling(20).std()
-    df["vol_ratio_5_20"] = df["vol_5"] / df["vol_20"].replace(0.0, np.nan)
-
-    df["rsi_14"] = (compute_rsi(close, 14) - 50.0) / 50.0
-
-    ma_20 = close.rolling(20).mean()
-    std_20 = close.rolling(20).std().replace(0.0, np.nan)
-    df["bb_pct_b_20"] = (close - (ma_20 - 2.0 * std_20)) / (4.0 * std_20)
-    df["bb_width_20"] = (4.0 * std_20) / ma_20
-
-    prev_close = close.shift(1)
-    tr = pd.concat(
-        [
-            (high - low),
-            (high - prev_close).abs(),
-            (low - prev_close).abs(),
-        ],
-        axis=1,
-    ).max(axis=1)
-    atr_14 = tr.rolling(14).mean()
-    df["atr_14"] = atr_14
-    df["atr_norm_14"] = atr_14 / close
-
-    ma_50 = close.rolling(50).mean()
-    std_50 = close.rolling(50).std().replace(0.0, np.nan)
-    df["z_ma_20"] = (close - ma_20) / std_20
-    df["z_ma_50"] = (close - ma_50) / std_50
-
-    bar_range = (high - low).replace(0.0, np.nan)
-    df["bar_body_ratio"] = ((close - open_p) / bar_range).fillna(0.0)
-
-    signs = np.sign(log_ret.fillna(0.0).to_numpy())
-    streaks = np.zeros(len(signs), dtype=float)
-    cur = 0.0
-    for i, s in enumerate(signs):
-        if s == 0:
-            cur = 0.0
-        elif (cur >= 0 and s > 0) or (cur <= 0 and s < 0):
-            cur += s
-        else:
-            cur = s
-        streaks[i] = cur
-    df["streak_signed"] = streaks
-    return df
+    h4_trend: int = 0
+    h4_label: str = "H4_RANGE"
+    adx_14: float = 0.0
+    tp_hit_prob: float = 0.0
+    expected_r: float = 0.0
+    ai_gate_passed: bool = False
+    conviction_tier: str = "NONE"
 
 
 def _evaluate_rule_votes(row: pd.Series) -> Dict[str, int]:
-    """Evaluate S1, S2, S4, and S5 strategy rules on a single feature row using exact backtest thresholds."""
+    """Evaluate S1, S2, S4, and S5 strategy rules with ADX trend/chop filtering."""
     z20 = float(row.get("z_ma_20", 0.0) or 0.0)
     z50 = float(row.get("z_ma_50", 0.0) or 0.0)
     rsi = float(row.get("rsi_14", 0.0) or 0.0)
     bb_b = float(row.get("bb_pct_b_20", 0.5) or 0.5)
     streak = float(row.get("streak_signed", 0.0) or 0.0)
+    adx = float(row.get("adx_14", 0.22) or 0.22)
 
-    s1 = 1 if (z20 > 1.0 and z50 > 0.0) else (-1 if (z20 < -1.0 and z50 < 0.0) else 0)
-    s2 = 1 if (z50 > 0.4 and rsi < 0.0) else (-1 if (z50 < -0.4 and rsi > 0.0) else 0)
-    s4 = 1 if (bb_b < 0.05 and rsi < -0.35) else (-1 if (bb_b > 0.95 and rsi > 0.35) else 0)
+    s1 = (1 if (z20 > 1.0 and z50 > 0.0) else (-1 if (z20 < -1.0 and z50 < 0.0) else 0)) if adx >= 0.20 else 0
+    s2 = (1 if (z50 > 0.4 and rsi < 0.0) else (-1 if (z50 < -0.4 and rsi > 0.0) else 0)) if adx >= 0.20 else 0
+    s4 = (1 if (bb_b < 0.05 and rsi < -0.35) else (-1 if (bb_b > 0.95 and rsi > 0.35) else 0)) if adx <= 0.32 else 0
     s5 = 1 if (streak <= -4.0) else (-1 if (streak >= 4.0) else 0)
     return {
         "S1_Trend_Breakout": s1,
@@ -140,33 +102,100 @@ def _evaluate_rule_votes(row: pd.Series) -> Dict[str, int]:
     }
 
 
+def _fit_calibrated_direction_ensemble(
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    X_val: np.ndarray,
+    y_val: np.ndarray,
+) -> Dict[str, Any]:
+    """Train a 3-model regularized ensemble on triple-barrier labels and Platt-calibrate on validation."""
+    if len(np.unique(y_train)) < 2:
+        dummy = DummyClassifier(strategy="prior", random_state=42).fit(X_train, y_train)
+        return {
+            "models": [dummy],
+            "calibrator": PlattCalibrator().fit(np.full(len(y_val), float(np.mean(y_train))), y_val),
+            "val_auc": 0.50,
+        }
+
+    candidates = [
+        LogisticRegression(C=0.1, max_iter=300, random_state=42),
+        HistGradientBoostingClassifier(
+            max_depth=3,
+            min_samples_leaf=max(10, min(60, len(X_train) // 12)),
+            l2_regularization=2.5,
+            learning_rate=0.04,
+            max_iter=80,
+            early_stopping=True,
+            validation_fraction=0.15,
+            random_state=42,
+        ),
+        MLPClassifier(
+            hidden_layer_sizes=(32, 16),
+            alpha=0.6,
+            learning_rate_init=0.002,
+            max_iter=100,
+            early_stopping=True,
+            validation_fraction=0.15,
+            random_state=42,
+        ),
+    ]
+
+    trained_models: List[Any] = []
+    val_preds: List[np.ndarray] = []
+    for mdl in candidates:
+        mdl.fit(X_train, y_train)
+        trained_models.append(mdl)
+        val_preds.append(mdl.predict_proba(X_val)[:, 1])
+
+    val_ens_prob = np.mean(np.column_stack(val_preds), axis=1)
+    calibrator = PlattCalibrator(reg_lambda=1.5).fit(val_ens_prob, y_val)
+    val_cal_prob = calibrator.transform(val_ens_prob)
+    val_auc = float(roc_auc_score(y_val, val_cal_prob)) if len(np.unique(y_val)) == 2 else 0.50
+    return {
+        "models": trained_models,
+        "calibrator": calibrator,
+        "val_auc": round(val_auc, 4),
+    }
+
+
+def _predict_calibrated_ensemble(head: Dict[str, Any], X: np.ndarray) -> float:
+    probs = [float(m.predict_proba(X)[0, 1]) for m in head["models"]]
+    raw_mean = np.array([float(np.mean(probs))], dtype=float)
+    cal = float(head["calibrator"].transform(raw_mean)[0])
+    return float(np.clip(cal, 0.01, 0.99))
+
+
 class LiveH1Scanner:
-    """Walk-forward ML and multi-strategy H1 scanner with closed-bar anti-repainting and caching."""
+    """Multi-timeframe (H4+H1) walk-forward Triple-Barrier AI and rule scanner."""
 
     def __init__(
         self,
         bridge_dir: Optional[Path] = None,
         horizon_bars: int = 4,
         retrain_every_bars: int = 24,
+        risk_config: Optional[RiskConfig] = None,
     ) -> None:
         self.bridge_dir = bridge_dir
         self.horizon_bars = horizon_bars
         self.retrain_every_bars = retrain_every_bars
+        self.risk_config = risk_config or RiskConfig()
         self._model_cache: Dict[str, Dict[str, Any]] = {}
         self.last_emitted_bar_epoch: Dict[str, int] = {}
 
-    def _load_symbol_candles(self, symbol: str) -> Tuple[pd.DataFrame, str]:
-        spec = ALL_INSTRUMENTS[symbol]
-        candidate_dirs: List[Tuple[Path, str]] = []
+    def _candidate_dirs(self) -> List[Tuple[Path, str]]:
+        dirs: List[Tuple[Path, str]] = []
         if self.bridge_dir is not None:
-            candidate_dirs.append((self.bridge_dir, "deriv_mt5_ea_bridge_live"))
+            dirs.append((self.bridge_dir, "deriv_mt5_ea_bridge_live"))
         common = get_mt5_common_files_dir()
         if common is not None:
-            candidate_dirs.append((common / "mero_trade", "deriv_mt5_ea_bridge_live"))
-        candidate_dirs.append((MT5_BRIDGE_DIR, "deriv_mt5_ea_bridge_live"))
-        candidate_dirs.append((RAW_DATA_DIR, "cached_h1_candles"))
+            dirs.append((common / "mero_trade", "deriv_mt5_ea_bridge_live"))
+        dirs.append((MT5_BRIDGE_DIR, "deriv_mt5_ea_bridge_live"))
+        dirs.append((RAW_DATA_DIR, "cached_h1_candles"))
+        return dirs
 
-        for d, default_src in candidate_dirs:
+    def _load_symbol_candles(self, symbol: str) -> Tuple[pd.DataFrame, str]:
+        spec = ALL_INSTRUMENTS[symbol]
+        for d, default_src in self._candidate_dirs():
             try:
                 p = d / f"{symbol}_H1_candles.csv"
                 if p.exists():
@@ -186,16 +215,67 @@ class LiveH1Scanner:
         cleaned, _ = validate_and_clean_candles(df_gen)
         return cleaned, str(cleaned["source"].iloc[0])
 
-    def _get_or_train_bundle(self, symbol: str, hist_df: pd.DataFrame) -> Dict[str, Any]:
-        """Train and cache a leak-free walk-forward ML bundle strictly on completed historical bars."""
-        feat_df, _ = build_feature_table(hist_df, horizon_bars=self.horizon_bars)
+    def _load_h4_candles(self, symbol: str, df_h1: pd.DataFrame) -> pd.DataFrame:
+        """Load MT5-exported H4 candles if present, else resample cleanly from H1 candles."""
+        for d, _ in self._candidate_dirs():
+            try:
+                p = d / f"{symbol}_H4_candles.csv"
+                if p.exists():
+                    df = pd.read_csv(p)
+                    if {"epoch", "open", "high", "low", "close"}.issubset(df.columns) and len(df) >= 60:
+                        df["symbol"] = symbol
+                        df["timestamp"] = pd.to_datetime(df["epoch"], unit="s", utc=True)
+                        cleaned, _ = validate_and_clean_candles(df)
+                        if len(cleaned) >= 60:
+                            return cleaned
+            except (PermissionError, OSError, ValueError):
+                continue
+
+        df_tmp = df_h1.copy().sort_values("epoch")
+        df_tmp["h4_epoch"] = (df_tmp["epoch"].astype(int) // 14400) * 14400
+        agg: Dict[str, Any] = {"open": "first", "high": "max", "low": "min", "close": "last"}
+        if "tick_volume" in df_tmp.columns:
+            agg["tick_volume"] = "sum"
+        res = df_tmp.groupby("h4_epoch", as_index=False).agg(agg).rename(columns={"h4_epoch": "epoch"})
+        return res.sort_values("epoch").reset_index(drop=True)
+
+    @staticmethod
+    def _compute_h4_context(df_h4: pd.DataFrame) -> Tuple[int, str]:
+        """Compute non-repainting higher-timeframe (H4) directional bias on the latest closed H4 bar."""
+        if len(df_h4) < 55:
+            return 0, "H4_RANGE"
+        feat_h4 = compute_feature_frame(df_h4)
+        last_epoch = int(feat_h4["epoch"].iloc[-1])
+        is_forming = (time.time() - last_epoch) < 14400.0
+        idx = len(feat_h4) - 2 if (is_forming and len(feat_h4) >= 56) else (len(feat_h4) - 1)
+        row = feat_h4.iloc[idx]
+
+        ema20 = float(row.get("ema_20", 0.0) or 0.0)
+        ema50 = float(row.get("ema_50", 0.0) or 0.0)
+        z50 = float(row.get("z_ma_50", 0.0) or 0.0)
+        slope50 = float(row.get("ema_slope_50", 0.0) or 0.0)
+
+        if (ema20 > ema50 and z50 > 0.15) or (slope50 > 0.15 and z50 > 0.0):
+            return 1, "H4_BULL"
+        if (ema20 < ema50 and z50 < -0.15) or (slope50 < -0.15 and z50 < 0.0):
+            return -1, "H4_BEAR"
+        return 0, "H4_RANGE"
+
+    def _get_or_train_bundle(self, symbol: str, hist_df: pd.DataFrame, spec: InstrumentSpec) -> Dict[str, Any]:
+        """Train and cache leak-free triple-barrier Long & Short ensembles with embargoed split."""
+        feat_df, _ = build_feature_table(
+            hist_df,
+            horizon_bars=self.horizon_bars,
+            spread_points=spec.typical_spread_points,
+            max_barrier_bars=12,
+        )
         n_rows = len(feat_df)
 
         cached = self._model_cache.get(symbol)
         if cached is not None and (n_rows - cached["n_rows"]) < self.retrain_every_bars:
             return cached
 
-        train_df, val_df, _ = chronological_split(feat_df, train_frac=0.80, val_frac=0.20)
+        train_df, val_df, _ = chronological_split(feat_df, train_frac=0.75, val_frac=0.25, embargo_bars=12)
         if len(val_df) < 15 or len(train_df) < 40:
             cut = max(30, int(len(feat_df) * 0.75))
             train_df = feat_df.iloc[:cut].copy()
@@ -206,7 +286,6 @@ class LiveH1Scanner:
 
         X_tr_raw = train_df[FEATURE_COLUMNS].to_numpy(dtype=float)
         X_va_raw = val_df[FEATURE_COLUMNS].to_numpy(dtype=float)
-
         X_tr_s = scaler.fit_transform(imputer.fit_transform(X_tr_raw))
         X_va_s = scaler.transform(imputer.transform(X_va_raw))
 
@@ -251,76 +330,59 @@ class LiveH1Scanner:
 
         X_train = np.column_stack([X_tr_s, tr_reg])
         X_val = np.column_stack([X_va_s, va_reg])
-        y_train = train_df["target_up"].to_numpy(dtype=int)
-        y_val = val_df["target_up"].to_numpy(dtype=int)
 
-        candidates = {
-            "LogisticRegression_L2": LogisticRegression(C=0.1, max_iter=300, random_state=42),
-            "HistGradientBoosting": HistGradientBoostingClassifier(
-                max_depth=3,
-                min_samples_leaf=max(10, min(60, len(X_train) // 12)),
-                l2_regularization=2.0,
-                learning_rate=0.04,
-                max_iter=80,
-                early_stopping=True,
-                validation_fraction=0.15,
-                random_state=42,
-            ),
-            "MLPSequenceNet": MLPClassifier(
-                hidden_layer_sizes=(32, 16),
-                alpha=0.5,
-                learning_rate_init=0.002,
-                max_iter=120,
-                early_stopping=True,
-                validation_fraction=0.15,
-                random_state=42,
-            ),
-        }
+        long_head = _fit_calibrated_direction_ensemble(
+            X_train,
+            train_df["tb_long_win"].to_numpy(dtype=int),
+            X_val,
+            val_df["tb_long_win"].to_numpy(dtype=int),
+        )
+        short_head = _fit_calibrated_direction_ensemble(
+            X_train,
+            train_df["tb_short_win"].to_numpy(dtype=int),
+            X_val,
+            val_df["tb_short_win"].to_numpy(dtype=int),
+        )
 
-        best_name = "LogisticRegression_L2"
-        best_model = None
-        best_auc = -1.0
-        for name, mdl in candidates.items():
-            mdl.fit(X_train, y_train)
-            if len(np.unique(y_val)) == 2:
-                va_prob = mdl.predict_proba(X_val)[:, 1]
-                auc = float(roc_auc_score(y_val, va_prob))
-            else:
-                auc = 0.5
-            if auc > best_auc:
-                best_auc = auc
-                best_name = name
-                best_model = mdl
-
+        best_auc = max(float(long_head["val_auc"]), float(short_head["val_auc"]))
         bundle = {
             "imputer": imputer,
             "scaler": scaler,
             "km": best_km,
             "rank_map": rank_map,
             "vol_indices": vol_indices,
-            "model": best_model,
-            "model_name": best_name,
+            "long_head": long_head,
+            "short_head": short_head,
             "val_auc": round(best_auc, 4),
+            "val_auc_long": long_head["val_auc"],
+            "val_auc_short": short_head["val_auc"],
+            "ai_gate_passed": bool(best_auc >= 0.54),
             "n_rows": n_rows,
         }
         self._model_cache[symbol] = bundle
         return bundle
 
-    def analyze_symbol(self, symbol: str, force_directional: bool = False) -> LiveSignalCandidate:
-        """Analyze the latest closed H1 bar for symbol and produce a LiveSignalCandidate."""
+    def analyze_symbol(
+        self,
+        symbol: str,
+        force_directional: bool = False,
+        enable_session_filter: Optional[bool] = None,
+    ) -> LiveSignalCandidate:
+        """Analyze closed H4+H1 bars for symbol using calibrated triple-barrier ensembles and rule filters."""
         spec = ALL_INSTRUMENTS[symbol]
         df_raw, data_source = self._load_symbol_candles(symbol)
-        df_feat = compute_causal_features_live(df_raw)
+        df_h4 = self._load_h4_candles(symbol, df_raw)
+        h4_trend, h4_label = self._compute_h4_context(df_h4)
 
+        df_feat = compute_feature_frame(df_raw)
         last_epoch = int(df_feat["epoch"].iloc[-1])
         is_forming = (time.time() - last_epoch) < 3600.0
         closed_pos = len(df_feat) - 2 if (is_forming and len(df_feat) >= 60) else (len(df_feat) - 1)
         bar_epoch = int(df_feat["epoch"].iloc[closed_pos])
         live_entry = float(df_feat["close"].iloc[-1])
 
-        # Strictly exclude closed_pos from training target window to prevent lookahead
         hist_df = df_raw.iloc[:closed_pos].copy()
-        bundle = self._get_or_train_bundle(symbol, hist_df)
+        bundle = self._get_or_train_bundle(symbol, hist_df, spec)
 
         row_closed = df_feat.iloc[closed_pos]
         x_raw = df_feat.iloc[[closed_pos]][FEATURE_COLUMNS].to_numpy(dtype=float)
@@ -329,9 +391,14 @@ class LiveH1Scanner:
         reg_id = int(bundle["rank_map"].get(reg_raw, reg_raw))
         x_in = np.column_stack([x_s, [reg_id]])
 
-        ai_prob_up = float(bundle["model"].predict_proba(x_in)[0, 1])
-        ai_prob_up = float(np.clip(ai_prob_up, 0.01, 0.99))
-        model_name = bundle["model_name"]
+        p_long_tp = _predict_calibrated_ensemble(bundle["long_head"], x_in)
+        p_short_tp = _predict_calibrated_ensemble(bundle["short_head"], x_in)
+        ai_prob_up = float(np.clip(p_long_tp / max(p_long_tp + p_short_tp, 1e-6), 0.01, 0.99))
+        ev_long = p_long_tp * 2.0 - (1.0 - p_long_tp)
+        ev_short = p_short_tp * 2.0 - (1.0 - p_short_tp)
+
+        adx_val = float(row_closed.get("adx_14", 0.22) or 0.22)
+        ai_gate_passed = bool(bundle["ai_gate_passed"])
         regime_label = f"regime_{reg_id} ({'Active Vol' if reg_id > 0 else 'Quiet Vol'})"
 
         rule_votes = _evaluate_rule_votes(row_closed)
@@ -340,47 +407,97 @@ class LiveH1Scanner:
         )
         primary_vote = rule_votes.get(primary_name, 0)
         secondary_vote = rule_votes.get(secondary_name, 0)
-        ai_vote = 1 if ai_prob_up >= 0.54 else (-1 if ai_prob_up <= 0.46 else 0)
+
+        ai_vote = 0
+        if ai_gate_passed:
+            if p_long_tp >= 0.38 and p_long_tp > (p_short_tp + 0.03):
+                ai_vote = 1
+            elif p_short_tp >= 0.38 and p_short_tp > (p_long_tp + 0.03):
+                ai_vote = -1
 
         direction = 0
         strategy_id = "NEUTRAL_NO_EDGE"
+        conviction_tier = "NONE"
+        tp_hit_prob = max(p_long_tp, p_short_tp)
+        expected_r = max(ev_long, ev_short)
         confidence = round(max(ai_prob_up, 1.0 - ai_prob_up), 4)
-        notes = f"Val ROC-AUC={bundle['val_auc']:.3f}"
+        notes = (
+            f"H4={h4_label} | ADX={adx_val * 100.0:.1f} | "
+            f"TB_AUC={bundle['val_auc']:.3f} ({'PASS' if ai_gate_passed else 'GATED'})"
+        )
 
-        if primary_name == "AI_WalkForward":
-            if ai_vote != 0:
-                direction = ai_vote
-                strategy_id = f"AI_WalkForward_{model_name}_H1"
-            elif secondary_vote != 0:
-                direction = secondary_vote
-                strategy_id = f"{secondary_name}_H1"
-                confidence = max(confidence, 0.54)
+        use_session = self.risk_config.enable_session_filter if enable_session_filter is None else enable_session_filter
+        bar_hour_utc = (bar_epoch // 3600) % 24
+        lo_hr, hi_hr = FINANCIAL_SESSION_HOURS_UTC
+        in_session = spec.category.startswith("synthetic_") or (lo_hr <= bar_hour_utc <= hi_hr)
+
+        if use_session and not in_session and not force_directional:
+            strategy_id = "OUTSIDE_ACTIVE_SESSION"
+            notes = f"{notes} | Hour {bar_hour_utc:02d}:00 UTC outside active {lo_hr:02d}-{hi_hr:02d} session."
         else:
-            if primary_vote != 0 and (ai_vote == 0 or ai_vote == primary_vote):
-                direction = primary_vote
-                strategy_id = f"{primary_name}_H1"
-                dir_prob = ai_prob_up if direction == 1 else (1.0 - ai_prob_up)
-                confidence = round(max(0.55, dir_prob), 4)
-            elif ai_vote != 0 and (primary_vote == 0 or secondary_vote == ai_vote):
-                direction = ai_vote
-                strategy_id = f"AI_{model_name}_H1"
-                confidence = round(ai_prob_up if direction == 1 else (1.0 - ai_prob_up), 4)
-            elif secondary_vote != 0 and ai_vote == 0:
-                direction = secondary_vote
-                strategy_id = f"{secondary_name}_H1"
-                confidence = round(max(0.54, confidence), 4)
+            cand_dir = 0
+            cand_rule = ""
+            if primary_vote != 0 and h4_trend != -primary_vote:
+                cand_dir = primary_vote
+                cand_rule = primary_name
+            elif secondary_vote != 0 and h4_trend != -secondary_vote:
+                cand_dir = secondary_vote
+                cand_rule = secondary_name
+
+            if cand_dir != 0:
+                own_tp_prob = p_long_tp if cand_dir == 1 else p_short_tp
+                opp_tp_prob = p_short_tp if cand_dir == 1 else p_long_tp
+                own_ev = ev_long if cand_dir == 1 else ev_short
+                tp_hit_prob = own_tp_prob
+                expected_r = own_ev
+
+                if ai_gate_passed and opp_tp_prob >= 0.44 and ai_vote == -cand_dir:
+                    direction = 0
+                    strategy_id = "AI_CONFLUENCE_VETO"
+                    conviction_tier = "NONE"
+                elif ai_gate_passed and (ai_vote == cand_dir or own_tp_prob >= 0.38):
+                    direction = cand_dir
+                    strategy_id = f"{cand_rule}_AI_H1"
+                    conviction_tier = "A_PLUS"
+                    confidence = round(min(0.75, max(0.58, 0.52 + max(own_ev, 0.0) * 0.25)), 4)
+                else:
+                    direction = cand_dir
+                    strategy_id = f"{cand_rule}_H1"
+                    conviction_tier = "STANDARD"
+                    confidence = 0.55
+            elif (
+                not spec.category.startswith("synthetic_")
+                and ai_gate_passed
+                and ai_vote != 0
+                and h4_trend == ai_vote
+                and adx_val >= 0.20
+            ):
+                own_tp_prob = p_long_tp if ai_vote == 1 else p_short_tp
+                own_ev = ev_long if ai_vote == 1 else ev_short
+                if own_tp_prob >= 0.42:
+                    direction = ai_vote
+                    strategy_id = "AI_TripleBarrier_H1"
+                    conviction_tier = "STANDARD"
+                    tp_hit_prob = own_tp_prob
+                    expected_r = own_ev
+                    confidence = round(min(0.70, max(0.55, 0.50 + max(own_ev, 0.0) * 0.20)), 4)
 
         if direction == 0 and force_directional:
             if primary_vote != 0:
                 direction = primary_vote
             elif secondary_vote != 0:
                 direction = secondary_vote
+            elif h4_trend != 0:
+                direction = h4_trend
             else:
-                direction = 1 if ai_prob_up >= 0.5 else -1
-            strategy_id = f"MANUAL_LEAN_{model_name}_H1"
-            raw_conf = ai_prob_up if direction == 1 else (1.0 - ai_prob_up)
-            confidence = round(max(0.53, raw_conf), 4)
-            notes = f"{notes} | Manual /signal override (neutral bar lean floored at 0.53 threshold)."
+                direction = 1 if p_long_tp >= p_short_tp else -1
+            strategy_id = "MANUAL_LEAN_TripleBarrier_H1"
+            conviction_tier = "STANDARD"
+            own_tp_prob = p_long_tp if direction == 1 else p_short_tp
+            tp_hit_prob = own_tp_prob
+            expected_r = ev_long if direction == 1 else ev_short
+            confidence = round(max(0.53, own_tp_prob + 0.15), 4)
+            notes = f"{notes} | Explicit forced directional mode."
 
         atr_val = float(row_closed.get("atr_14", 0.0) or 0.0)
         if np.isnan(atr_val) or atr_val <= 0.0:
@@ -413,16 +530,26 @@ class LiveH1Scanner:
             rule_votes=rule_votes,
             data_source=data_source,
             notes=notes,
+            h4_trend=h4_trend,
+            h4_label=h4_label,
+            adx_14=round(adx_val * 100.0, 2),
+            tp_hit_prob=round(tp_hit_prob, 4),
+            expected_r=round(expected_r, 3),
+            ai_gate_passed=ai_gate_passed,
+            conviction_tier=conviction_tier,
         )
 
     def scan_new_closed_bars(
         self,
         symbols: Sequence[str] = DEFAULT_LIVE_PORTFOLIO,
+        require_live_data: bool = True,
     ) -> List[LiveSignalCandidate]:
-        """Scan all portfolio symbols and return newly closed H1 directional candidates (deduplicated per bar)."""
+        """Scan all portfolio symbols and return newly closed directional candidates (deduplicated per bar)."""
         emitted: List[LiveSignalCandidate] = []
         for sym in symbols:
             cand = self.analyze_symbol(sym, force_directional=False)
+            if require_live_data and cand.data_source != "deriv_mt5_ea_bridge_live":
+                continue
             prev_epoch = self.last_emitted_bar_epoch.get(sym, 0)
             if cand.bar_epoch > prev_epoch:
                 self.last_emitted_bar_epoch[sym] = cand.bar_epoch
@@ -433,6 +560,7 @@ class LiveH1Scanner:
     def to_trade_signal(self, candidate: LiveSignalCandidate) -> TradeSignal:
         """Convert a directional LiveSignalCandidate into a RiskManager TradeSignal."""
         direction = candidate.direction if candidate.direction != 0 else 1
+        tier = candidate.conviction_tier if candidate.conviction_tier in ("A_PLUS", "STANDARD") else "STANDARD"
         return TradeSignal(
             symbol=candidate.symbol,
             direction=direction,
@@ -443,4 +571,9 @@ class LiveH1Scanner:
             strategy_id=candidate.strategy_id,
             regime_label=candidate.regime_label,
             notes=candidate.notes,
+            conviction_tier=tier,
+            atr=candidate.atr,
+            h4_trend=candidate.h4_trend,
+            tp_hit_prob=candidate.tp_hit_prob,
+            expected_r=candidate.expected_r,
         )

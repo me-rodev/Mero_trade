@@ -16,3 +16,4 @@ data/raw/
 data/mt5_bridge/
 reports/*.json
 *.log
+logs/

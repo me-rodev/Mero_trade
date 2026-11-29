@@ -216,14 +216,16 @@ ALL_INSTRUMENTS: Dict[str, InstrumentSpec] = {
 }
 
 DEFAULT_LIVE_PORTFOLIO: Tuple[str, ...] = (
+    "XAUUSD",
+    "EURUSD",
     "stpRNG",
     "BOOM500",
     "CRASH500",
     "R_100",
-    "EURUSD",
-    "XAUUSD",
 )
 
+USD_CORRELATED_SYMBOLS: Tuple[str, ...] = ("EURUSD", "XAUUSD", "US100")
+FINANCIAL_SESSION_HOURS_UTC: Tuple[int, int] = (7, 17)
 MT5_NASDAQ_ALIASES: Tuple[str, ...] = ("US100", "USTEC", "NAS100", "US Tech 100", "NDX")
 
 
@@ -231,12 +233,22 @@ MT5_NASDAQ_ALIASES: Tuple[str, ...] = ("US100", "USTEC", "NAS100", "US Tech 100"
 class RiskConfig:
     """Hard risk limits applied across all execution modes."""
 
-    risk_per_trade_pct: float = 0.005  # 0.5% default risk per trade
+    risk_per_trade_pct: float = 0.005  # 0.5% A+ risk per trade
+    standard_risk_per_trade_pct: float = 0.0025  # 0.25% standard risk per trade
     max_risk_per_trade_pct: float = 0.01  # 1.0% hard cap
+    max_portfolio_heat_pct: float = 0.025  # 2.5% max concurrent open risk across active positions
     daily_loss_limit_pct: float = 0.03  # 3.0% daily stop
     max_drawdown_breaker_pct: float = 0.10  # 10.0% circuit breaker
     max_open_positions: int = 5
+    max_correlated_usd_positions: int = 2
     min_confidence_threshold: float = 0.53  # Minimum calibrated win probability
+    max_spread_to_sl_ratio: float = 0.12  # Skip entry if live spread > 12% of SL distance
+    allow_counter_spike: bool = False  # Block CRASH500 BUY & BOOM500 SELL gap-slippage exposure
+    signal_ttl_sec: int = 2700  # 45-minute expiry for SEMI_AUTO cards
+    max_entry_drift_atr: float = 0.50  # Expire approval if live price drifted > 0.5x ATR
+    cooldown_consecutive_losses: int = 2
+    cooldown_hours: float = 12.0
+    enable_session_filter: bool = True
 
 
 @dataclass(frozen=True)

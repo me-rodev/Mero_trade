@@ -3,20 +3,22 @@
 import csv
 from pathlib import Path
 import tempfile
+import time
 
 import numpy as np
 import pandas as pd
 
 from mero_trade.analytics.randomness import audit_crash_boom_spikes, run_randomness_audit
-from mero_trade.backtest.engine import evaluate_signal_series
+from mero_trade.backtest.engine import evaluate_signal_series, simulate_execution_matched_backtest
 from mero_trade.config import ALL_INSTRUMENTS, RiskConfig, SYNTHETIC_INSTRUMENTS
 from mero_trade.data.deriv_client import generate_structural_synthetic_data, validate_and_clean_candles
 from mero_trade.data.mt5_client import generate_higher_timeframe_data
 from mero_trade.execution.broker_base import PaperSignalBrokerAdapter
 from mero_trade.execution.mt5_adapter import MT5BrokerAdapter
-from mero_trade.execution.risk import AccountState, ExecutionMode, RiskManager, TradeSignal
+from mero_trade.execution.risk import AccountState, ExecutionMode, LiveSymbolSpec, RiskManager, TradeSignal
+from mero_trade.ml.compat import PlattCalibrator
 from mero_trade.ml.live_scanner import LiveH1Scanner, LiveSignalCandidate
-from mero_trade.ml.pipeline import build_feature_table, chronological_split, run_walk_forward_ml_suite
+from mero_trade.ml.pipeline import FEATURE_COLUMNS, build_feature_table, chronological_split, run_walk_forward_ml_suite
 from mero_trade.notifications.telegram_bot import TelegramSignalBot
 from mero_trade.notifications.telegram_setup import dispatch_candidate_to_bot
 
@@ -337,6 +339,253 @@ def test_kill_switch_safety_and_blocked_spam_suppression() -> None:
         assert len(bot.messages_sent) == msgs_before
 
 
+def test_triple_barrier_labels_purged_split_and_platt_calibration() -> None:
+    spec = ALL_INSTRUMENTS["EURUSD"]
+    df_c, _ = generate_higher_timeframe_data(spec, timeframe="H1", n_candles=600, seed=77)
+    feat_df, prep = build_feature_table(df_c, horizon_bars=4, spread_points=spec.typical_spread_points, max_barrier_bars=12)
+    assert len(FEATURE_COLUMNS) == 26
+    assert all(col in feat_df.columns for col in FEATURE_COLUMNS)
+    assert prep["remaining_feature_nans_post_trim"] == 0
+    assert {"tb_long_win", "tb_short_win", "tb_long_r", "tb_short_r"}.issubset(feat_df.columns)
+    assert set(feat_df["tb_long_win"].unique()).issubset({0, 1})
+
+    tr, va, te = chronological_split(feat_df, train_frac=0.60, val_frac=0.20, embargo_bars=12)
+    assert (va.index.min() - tr.index.max()) == 13
+    assert (te.index.min() - va.index.max()) == 13
+
+    rng = np.random.default_rng(12)
+    raw_probs = rng.uniform(0.25, 0.75, size=120)
+    y_cal = (rng.random(120) < raw_probs).astype(int)
+    cal = PlattCalibrator().fit(raw_probs, y_cal)
+    transformed = cal.transform(raw_probs)
+    assert np.all((transformed > 0.0) & (transformed < 1.0))
+
+
+def test_execution_matched_backtest_sl_tp_breakeven_trailing() -> None:
+    # Construct 12 cycles (120 bars) where price reaches +1.2R (triggering BE) before pulling back past entry
+    rows = []
+    signals = []
+    base_epoch = 1795000000
+    for c in range(12):
+        for k in range(10):
+            ep = base_epoch + (c * 10 + k) * 3600
+            if k == 0:
+                o, h, l, cl = 100.0, 100.5, 99.5, 100.0
+                signals.append(1)
+            elif k == 1:
+                # Reaches +1.2R (sl_dist=3.0 -> +3.6) triggering BE move, never hits +2R TP
+                o, h, l, cl = 100.0, 103.6, 99.8, 102.0
+                signals.append(0)
+            elif k == 2:
+                # Drops below original entry to 96.5 -> protected by BE SL instead of full -3.0 SL!
+                o, h, l, cl = 102.0, 102.0, 96.5, 98.0
+                signals.append(0)
+            else:
+                o, h, l, cl = 100.0, 100.4, 99.6, 100.0
+                signals.append(0)
+            rows.append({"epoch": ep, "open": o, "high": h, "low": l, "close": cl, "atr_14": 2.0})
+
+    df_bt = pd.DataFrame(rows)
+    spec_eu = ALL_INSTRUMENTS["stpRNG"]
+    em = simulate_execution_matched_backtest(
+        df_bt,
+        np.asarray(signals, dtype=int),
+        spec_eu,
+        "BE_Protection_Test",
+        timeframe="H1",
+    )
+    assert em.total_trades == 12
+    assert em.net_total_points >= -2.0  # Breakeven saved 12 * 3.0 = 36 points of SL losses
+
+    # Counter-spike CRASH500 BUY stopping immediately should reflect gap slippage
+    gap_rows = []
+    gap_sigs = []
+    for c in range(12):
+        for k in range(4):
+            ep = base_epoch + (c * 4 + k) * 3600
+            if k == 0:
+                gap_rows.append({"epoch": ep, "open": 2800.0, "high": 2801.0, "low": 2799.0, "close": 2800.0, "atr_14": 10.0})
+                gap_sigs.append(1)
+            elif k == 1:
+                gap_rows.append({"epoch": ep, "open": 2800.0, "high": 2800.5, "low": 2780.0, "close": 2782.0, "atr_14": 10.0})
+                gap_sigs.append(0)
+            else:
+                gap_rows.append({"epoch": ep, "open": 2790.0, "high": 2792.0, "low": 2788.0, "close": 2790.0, "atr_14": 10.0})
+                gap_sigs.append(0)
+    em_gap = simulate_execution_matched_backtest(
+        pd.DataFrame(gap_rows),
+        np.asarray(gap_sigs, dtype=int),
+        ALL_INSTRUMENTS["CRASH500"],
+        "Crash_Gap_Test",
+        timeframe="H1",
+    )
+    assert em_gap.net_total_points < -(12 * 15.0)
+
+
+def test_h4_multi_timeframe_adx_session_and_no_manual_lean() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir)
+        spec = ALL_INSTRUMENTS["EURUSD"]
+        # Anchor H1 candles so the last closed bar falls cleanly at 02:00 UTC (outside 07-17 UTC session)
+        n_bars = 300
+        end_02_utc = 1795572000  # 2026-11-25 02:00:00 UTC
+        epochs = [end_02_utc - (n_bars - 1 - i) * 3600 for i in range(n_bars)]
+        closes = np.linspace(1.1200, 1.0900, n_bars)
+        df_h1 = pd.DataFrame(
+            {
+                "epoch": epochs,
+                "open": closes + 0.0003,
+                "high": closes + 0.0008,
+                "low": closes - 0.0008,
+                "close": closes,
+                "tick_volume": np.full(n_bars, 500),
+            }
+        )
+        df_h1.to_csv(tmp_path / "EURUSD_H1_candles.csv", index=False)
+
+        scanner = LiveH1Scanner(bridge_dir=tmp_path)
+        off_hours = scanner.analyze_symbol("EURUSD", force_directional=False, enable_session_filter=True)
+        assert off_hours.direction == 0
+        assert off_hours.strategy_id == "OUTSIDE_ACTIVE_SESSION"
+        assert off_hours.h4_label == "H4_BEAR"
+
+        # With session filter disabled on a flat stpRNG bar, force_directional=False must remain NEUTRAL (no MANUAL_LEAN)
+        df_step, _ = generate_higher_timeframe_data(ALL_INSTRUMENTS["stpRNG"], timeframe="H1", n_candles=250, seed=5)
+        df_step.to_csv(tmp_path / "stpRNG_H1_candles.csv", index=False)
+        cand_step = scanner.analyze_symbol("stpRNG", force_directional=False)
+        assert "MANUAL_LEAN" not in cand_step.strategy_id
+
+
+def test_closed_trade_feedback_loop_and_auto_cooldown() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir)
+        state = AccountState(starting_balance=10000.0, current_equity=10000.0, peak_equity=10000.0, daily_start_equity=10000.0)
+        rm = RiskManager()
+        adapter = MT5BrokerAdapter(bridge_dir=tmp_path, account_state=state, allow_live_trading=False, risk_manager=rm)
+
+        adapter.feedback_engine.register_order("MERO-L1", "EURUSD", "S1_Trend_Breakout_H1", "STANDARD", 1.0900, 1.0880, 1.0940)
+        adapter.feedback_engine.register_order("MERO-L2", "EURUSD", "S1_Trend_Breakout_H1", "STANDARD", 1.0920, 1.0900, 1.0960)
+
+        now_ts = int(time.time())
+        with open(tmp_path / "closed_trades.csv", "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["deal_ticket", "epoch", "order_id", "canonical_symbol", "side", "volume", "price_close", "profit", "swap", "commission", "close_reason"])
+            w.writerow([9001, now_ts - 180, "MERO-L1", "EURUSD", "BUY_CLOSED", "0.10", "1.0880", "-50.00", "0.00", "0.00", "SL"])
+            w.writerow([9002, now_ts - 60, "MERO-L2", "EURUSD", "BUY_CLOSED", "0.10", "1.0900", "-50.00", "0.00", "0.00", "SL"])
+
+        sync_res = adapter.sync_account_state()
+        assert sync_res["feedback_sync"]["new_deals"] == 2
+        in_cd, cd_reason = adapter.feedback_engine.is_in_cooldown("EURUSD", "S1_Trend_Breakout_H1")
+        assert in_cd is True
+
+        sig = TradeSignal("EURUSD", 1, 1.0950, 1.0930, 1.0990, 0.60, "S1_Trend_Breakout_H1")
+        blocked = rm.evaluate_signal(sig, state, cooldown_reason=cd_reason)
+        assert blocked.approved is False
+        assert "Strategy cooldown active" in blocked.reason
+
+        cleared = adapter.feedback_engine.reset_cooldowns()
+        assert cleared == 1
+        assert adapter.feedback_engine.is_in_cooldown("EURUSD", "S1_Trend_Breakout_H1")[0] is False
+
+
+def test_live_spread_guard_tick_sizing_correlation_heat_and_counter_spike() -> None:
+    rm = RiskManager()
+    state = AccountState(starting_balance=10000.0, current_equity=10000.0, peak_equity=10000.0, daily_start_equity=10000.0)
+
+    # 1. Counter-spike protection
+    crash_buy = rm.evaluate_signal(TradeSignal("CRASH500", 1, 2750.0, 2730.0, 2790.0, 0.60, "S1_H1"), state)
+    assert crash_buy.approved is False and "Counter-spike" in crash_buy.reason
+    boom_sell = rm.evaluate_signal(TradeSignal("BOOM500", -1, 5600.0, 5630.0, 5540.0, 0.60, "S1_H1"), state)
+    assert boom_sell.approved is False and "Counter-spike" in boom_sell.reason
+
+    # 2. Spread spike guard (>12% of SL distance)
+    wide_spec = LiveSymbolSpec("EURUSD", 1.0900, 1.0908, 0.0008, 0.00001, 1.0, 0.00001, 100000.0, 0.01, 0.01, 50.0)
+    eu_sig = TradeSignal("EURUSD", 1, 1.0900, 1.0875, 1.0950, 0.60, "S1_H1", conviction_tier="A_PLUS")
+    spread_blk = rm.evaluate_signal(eu_sig, state, live_spec=wide_spec)
+    assert spread_blk.approved is False and "Spread spike guard" in spread_blk.reason
+
+    # 3. Live broker tick-value & conviction tier sizing
+    tight_spec = LiveSymbolSpec("EURUSD", 1.0900, 1.0901, 0.0001, 0.00001, 1.0, 0.00001, 100000.0, 0.01, 0.01, 50.0)
+    ok_a = rm.evaluate_signal(eu_sig, state, live_spec=tight_spec)
+    assert ok_a.approved is True and ok_a.risk_amount_currency == 50.0 and ok_a.position_size_units == 0.2
+
+    std_sig = TradeSignal("EURUSD", 1, 1.0900, 1.0875, 1.0950, 0.55, "S1_H1", conviction_tier="STANDARD")
+    ok_std = rm.evaluate_signal(std_sig, state, live_spec=tight_spec)
+    assert ok_std.approved is True and ok_std.risk_amount_currency == 25.0 and ok_std.position_size_units == 0.1
+
+    # 4. USD correlation cap (max 2 same-direction across EURUSD, XAUUSD, US100)
+    state.open_positions["EURUSD"] = eu_sig
+    state.open_positions["XAUUSD"] = TradeSignal("XAUUSD", 1, 2650.0, 2635.0, 2680.0, 0.60, "S1_H1")
+    nas_buy = rm.evaluate_signal(TradeSignal("US100", 1, 18600.0, 18500.0, 18800.0, 0.60, "S1_H1"), state)
+    assert nas_buy.approved is False and "USD correlation cap" in nas_buy.reason
+
+    # 5. Portfolio heat cap ($245 used vs $250 max -> <$10 remaining blocks trade)
+    state.open_positions.pop("XAUUSD")
+    state.open_risk_by_symbol["EURUSD"] = 245.0
+    heat_blk = rm.evaluate_signal(TradeSignal("stpRNG", 1, 7350.0, 7340.0, 7370.0, 0.60, "S4_H1"), state)
+    assert heat_blk.approved is False and "Portfolio heat cap" in heat_blk.reason
+
+
+def test_approval_time_risk_revalidation_ttl_drift_and_persisted_risk_state() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir)
+        state = AccountState(starting_balance=10000.0, current_equity=10000.0, peak_equity=10000.0, daily_start_equity=10000.0)
+        rm = RiskManager()
+        adapter = MT5BrokerAdapter(bridge_dir=tmp_path, account_state=state, allow_live_trading=False, risk_manager=rm)
+
+        # 1. Queue pending XAUUSD order, then fill 5 slots -> approval must reject instead of opening a 6th position
+        dec_xau = rm.evaluate_signal(
+            TradeSignal("XAUUSD", 1, 3500.0, 3480.0, 3540.0, 0.60, "S1_H1", atr=10.0),
+            state,
+            mode=ExecutionMode.SEMI_AUTO,
+        )
+        rec = adapter.dispatch_decision(dec_xau)
+        oid = rec["order_id"]
+        for sym in ("EURUSD", "stpRNG", "R_100", "CRASH500", "BOOM500"):
+            state.open_positions[sym] = TradeSignal(sym, 1, 100.0, 95.0, 110.0, 0.58, "S1_H1")
+        cap_res = adapter.approve_pending_order(oid)
+        assert cap_res["status"] == "BLOCKED_BY_RISK"
+
+        # 2. TTL expiry (>45m)
+        state.open_positions.clear()
+        dec2 = rm.evaluate_signal(
+            TradeSignal("EURUSD", 1, 1.0900, 1.0880, 1.0940, 0.60, "S1_H1", atr=0.0010),
+            state,
+            mode=ExecutionMode.SEMI_AUTO,
+        )
+        oid2 = adapter.dispatch_decision(dec2)["order_id"]
+        adapter._pending_created_at[oid2] = time.time() - 3000.0
+        ttl_res = adapter.approve_pending_order(oid2)
+        assert ttl_res["status"] == "EXPIRED_SIGNAL_TTL"
+
+        # 3. Price drift expiry (> 0.5x ATR)
+        dec3 = rm.evaluate_signal(
+            TradeSignal("EURUSD", 1, 1.0900, 1.0880, 1.0940, 0.60, "S1_H1", atr=0.0010),
+            state,
+            mode=ExecutionMode.SEMI_AUTO,
+        )
+        oid3 = adapter.dispatch_decision(dec3)["order_id"]
+        with open(tmp_path / "symbol_specs.csv", "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["canonical_symbol", "broker_symbol", "bid", "ask", "spread_points", "point", "digits", "tick_value", "tick_size", "contract_size", "min_lot", "lot_step", "max_lot"])
+            w.writerow(["EURUSD", "EURUSD", "1.09190", "1.09200", "0.00010", "0.00001", 5, "1.0", "0.00001", "100000.0", "0.01", "0.01", "50.0"])
+        drift_res = adapter.approve_pending_order(oid3)
+        assert drift_res["status"] == "EXPIRED_PRICE_DRIFT"
+
+        # 4. Persisted risk_state.json retains peak_equity across adapter restarts
+        with open(tmp_path / "account_state.csv", "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["epoch", "balance", "equity", "margin_free", "trade_mode", "open_mero_count", "total_account_positions"])
+            w.writerow([int(time.time()), "10500.00", "10500.00", "10500.00", 0, 0, 0])
+        adapter.sync_account_state()
+        assert state.peak_equity == 10500.0
+
+        restarted_state = AccountState()
+        restarted_adapter = MT5BrokerAdapter(bridge_dir=tmp_path, account_state=restarted_state, allow_live_trading=False)
+        assert restarted_state.peak_equity == 10500.0
+        assert restarted_adapter.account_state.peak_equity == 10500.0
+
+
 if __name__ == "__main__":
     test_data_validation_and_cleaning()
     test_randomness_audit_on_synthetic_martingale()
@@ -349,4 +598,10 @@ if __name__ == "__main__":
     test_mt5_account_and_open_position_sync()
     test_live_h1_scanner_and_bar_deduplication()
     test_kill_switch_safety_and_blocked_spam_suppression()
-    print("ALL 11 UNIT TEST SUITES PASSED.")
+    test_triple_barrier_labels_purged_split_and_platt_calibration()
+    test_execution_matched_backtest_sl_tp_breakeven_trailing()
+    test_h4_multi_timeframe_adx_session_and_no_manual_lean()
+    test_closed_trade_feedback_loop_and_auto_cooldown()
+    test_live_spread_guard_tick_sizing_correlation_heat_and_counter_spike()
+    test_approval_time_risk_revalidation_ttl_drift_and_persisted_risk_state()
+    print("ALL 17 UNIT TEST SUITES PASSED.")

@@ -1,18 +1,24 @@
 //+------------------------------------------------------------------+
 //|                                            MeroTradeBridgeEA.mq5 |
-//|     Mero Trade Zero-Credential File & Execution Bridge for MT5   |
+//|  Mero Trade v3.00 File Bridge, Active Trade Manager & Feedback   |
 //+------------------------------------------------------------------+
 #property copyright "Mero Trade Quantitative Platform"
-#property version   "2.00"
+#property version   "3.00"
 #property strict
 
 #include <Trade\Trade.mqh>
 
-input int    InpTimerSeconds     = 3;          // Poll & account sync interval (seconds)
+input int    InpTimerSeconds     = 3;          // Poll, BE/Trail & account sync interval (seconds)
 input int    InpCandleRefreshSec = 60;         // Periodic H1 candle re-export interval (seconds)
 input int    InpExportBars       = 4000;       // Historical H1/H4 bars to export
 input long   InpMagicNumber      = 20261123;   // Mero Trade Magic Number
 input bool   InpDemoOnly         = true;       // Block execution on Real accounts
+input bool   InpEnableBreakeven  = true;       // Move SL to Breakeven at +InpBreakevenR
+input double InpBreakevenR       = 1.0;        // Profit R-multiple trigger for Breakeven
+input bool   InpEnableTrailing   = true;       // Engage proportional ATR trailing stop
+input double InpTrailStartR      = 1.3;        // Profit R-multiple trigger to start trailing
+input double InpTrailDistanceR   = 0.8;        // Trailing distance as multiple of initial SL distance
+input int    InpMaxHoldHours     = 24;         // Close stalled trades after N hours (0=disabled)
 
 CTrade ExtTrade;
 string ExtBridgeFolder      = "mero_trade";
@@ -22,6 +28,8 @@ string ExtLegacyInbox       = "mero_trade\\orders_inbox.csv";
 string ExtLegacyAck         = "mero_trade\\orders_ack.csv";
 string ExtAccountStateFile  = "mero_trade\\account_state.csv";
 string ExtOpenPositionsFile = "mero_trade\\open_positions.csv";
+string ExtSymbolSpecsFile   = "mero_trade\\symbol_specs.csv";
+string ExtClosedTradesFile  = "mero_trade\\closed_trades.csv";
 
 string SymbolsToExport[] = {
    "Volatility 75 Index",
@@ -145,6 +153,256 @@ void ExportHistory(string brokerSym, string canonicalSym, ENUM_TIMEFRAMES tf, st
       );
    }
    FileClose(handle);
+}
+
+//+------------------------------------------------------------------+
+//| Export live symbol spreads, tick values, and lot constraints     |
+//+------------------------------------------------------------------+
+void ExportSymbolSpecs()
+{
+   int hSpec = FileOpen(ExtSymbolSpecsFile, FILE_WRITE|FILE_CSV|FILE_ANSI|FILE_COMMON, ',');
+   if(hSpec == INVALID_HANDLE)
+      return;
+
+   FileWrite(hSpec, "canonical_symbol", "broker_symbol", "bid", "ask", "spread_points", "point", "digits", "tick_value", "tick_size", "contract_size", "min_lot", "lot_step", "max_lot");
+   for(int i = 0; i < ArraySize(CanonicalNames); i++)
+   {
+      string canonSym = CanonicalNames[i];
+      string brokerSym = ResolveBrokerSymbol(canonSym);
+      if(brokerSym == "")
+         continue;
+
+      double bid          = SymbolInfoDouble(brokerSym, SYMBOL_BID);
+      double ask          = SymbolInfoDouble(brokerSym, SYMBOL_ASK);
+      double point        = SymbolInfoDouble(brokerSym, SYMBOL_POINT);
+      int    digits       = (int)SymbolInfoInteger(brokerSym, SYMBOL_DIGITS);
+      double spreadPts    = MathMax(0.0, ask - bid);
+      double tickValue    = SymbolInfoDouble(brokerSym, SYMBOL_TRADE_TICK_VALUE);
+      double tickSize     = SymbolInfoDouble(brokerSym, SYMBOL_TRADE_TICK_SIZE);
+      double contractSize = SymbolInfoDouble(brokerSym, SYMBOL_TRADE_CONTRACT_SIZE);
+      double minVol       = SymbolInfoDouble(brokerSym, SYMBOL_VOLUME_MIN);
+      double stepVol      = SymbolInfoDouble(brokerSym, SYMBOL_VOLUME_STEP);
+      double maxVol       = SymbolInfoDouble(brokerSym, SYMBOL_VOLUME_MAX);
+
+      FileWrite(
+         hSpec,
+         canonSym,
+         brokerSym,
+         DoubleToString(bid, digits),
+         DoubleToString(ask, digits),
+         DoubleToString(spreadPts, digits),
+         DoubleToString(point, 8),
+         digits,
+         DoubleToString(tickValue, 5),
+         DoubleToString(tickSize, 8),
+         DoubleToString(contractSize, 4),
+         DoubleToString(minVol, 4),
+         DoubleToString(stepVol, 4),
+         DoubleToString(maxVol, 4)
+      );
+   }
+   FileClose(hSpec);
+}
+
+//+------------------------------------------------------------------+
+//| Export closed Mero Trade deals (last 60 days) for live feedback  |
+//+------------------------------------------------------------------+
+void ExportClosedTrades()
+{
+   datetime toTime   = TimeCurrent() + 3600;
+   datetime fromTime = TimeCurrent() - (60 * 86400);
+   if(!HistorySelect(fromTime, toTime))
+      return;
+
+   int totalDeals = HistoryDealsTotal();
+   ulong  posIds[];
+   string posOrders[];
+   int    posCount = 0;
+
+   // Pass 1: Map POSITION_ID -> original entry order comment ("MeroTrade:MERO-...")
+   for(int i = 0; i < totalDeals; i++)
+   {
+      ulong dTicket = HistoryDealGetTicket(i);
+      if(dTicket == 0 || HistoryDealGetInteger(dTicket, DEAL_MAGIC) != InpMagicNumber)
+         continue;
+      if(HistoryDealGetInteger(dTicket, DEAL_ENTRY) != DEAL_ENTRY_IN)
+         continue;
+
+      ulong  pId  = (ulong)HistoryDealGetInteger(dTicket, DEAL_POSITION_ID);
+      string cmt  = HistoryDealGetString(dTicket, DEAL_COMMENT);
+      StringReplace(cmt, "MeroTrade:", "");
+      StringReplace(cmt, ",", " ");
+      if(pId > 0)
+      {
+         if(cmt == "")
+            cmt = "MT5POS-" + IntegerToString((long)pId);
+         ArrayResize(posIds, posCount + 1);
+         ArrayResize(posOrders, posCount + 1);
+         posIds[posCount] = pId;
+         posOrders[posCount] = cmt;
+         posCount++;
+      }
+   }
+
+   int hClosed = FileOpen(ExtClosedTradesFile, FILE_WRITE|FILE_CSV|FILE_ANSI|FILE_COMMON, ',');
+   if(hClosed == INVALID_HANDLE)
+      return;
+
+   FileWrite(hClosed, "deal_ticket", "epoch", "order_id", "canonical_symbol", "side", "volume", "price_close", "profit", "swap", "commission", "close_reason");
+
+   // Pass 2: Export exit deals attributed back to their original Mero Trade order ID
+   for(int i = 0; i < totalDeals; i++)
+   {
+      ulong dTicket = HistoryDealGetTicket(i);
+      if(dTicket == 0)
+         continue;
+      long entryType = HistoryDealGetInteger(dTicket, DEAL_ENTRY);
+      if(entryType != DEAL_ENTRY_OUT && entryType != DEAL_ENTRY_OUT_BY)
+         continue;
+
+      long   dMagic   = HistoryDealGetInteger(dTicket, DEAL_MAGIC);
+      ulong  pId      = (ulong)HistoryDealGetInteger(dTicket, DEAL_POSITION_ID);
+      string orderId  = "";
+      bool   matched  = (dMagic == InpMagicNumber);
+      for(int k = 0; k < posCount; k++)
+      {
+         if(posIds[k] == pId)
+         {
+            orderId = posOrders[k];
+            matched = true;
+            break;
+         }
+      }
+      if(!matched)
+         continue;
+      if(orderId == "")
+      {
+         orderId = HistoryDealGetString(dTicket, DEAL_COMMENT);
+         StringReplace(orderId, "MeroTrade:", "");
+         StringReplace(orderId, ",", " ");
+      }
+      if(orderId == "")
+         orderId = "MT5POS-" + IntegerToString((long)pId);
+
+      string brokerSym = HistoryDealGetString(dTicket, DEAL_SYMBOL);
+      string canonSym  = ResolveCanonicalSymbol(brokerSym);
+      int    digits    = (int)SymbolInfoInteger(brokerSym, SYMBOL_DIGITS);
+      long   dType     = HistoryDealGetInteger(dTicket, DEAL_TYPE);
+      string sideStr   = (dType == DEAL_TYPE_SELL) ? "BUY_CLOSED" : "SELL_CLOSED";
+      double vol       = HistoryDealGetDouble(dTicket, DEAL_VOLUME);
+      double pClose    = HistoryDealGetDouble(dTicket, DEAL_PRICE);
+      double profit    = HistoryDealGetDouble(dTicket, DEAL_PROFIT);
+      double swap      = HistoryDealGetDouble(dTicket, DEAL_SWAP);
+      double comm      = HistoryDealGetDouble(dTicket, DEAL_COMMISSION);
+      long   reason    = HistoryDealGetInteger(dTicket, DEAL_REASON);
+
+      string reasonStr = "MANUAL_OR_EA";
+      if(reason == DEAL_REASON_SL)
+         reasonStr = "SL";
+      else if(reason == DEAL_REASON_TP)
+         reasonStr = "TP";
+      else if(reason == DEAL_REASON_SO)
+         reasonStr = "STOP_OUT";
+
+      FileWrite(
+         hClosed,
+         (long)dTicket,
+         (long)HistoryDealGetInteger(dTicket, DEAL_TIME),
+         orderId,
+         canonSym,
+         sideStr,
+         DoubleToString(vol, 4),
+         DoubleToString(pClose, digits),
+         DoubleToString(profit, 2),
+         DoubleToString(swap, 2),
+         DoubleToString(comm, 2),
+         reasonStr
+      );
+   }
+   FileClose(hClosed);
+}
+
+//+------------------------------------------------------------------+
+//| Active Trade Management: Breakeven, ATR Trail & 24h Time-Stop    |
+//+------------------------------------------------------------------+
+void ManageOpenPositions()
+{
+   datetime now = TimeCurrent();
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || PositionGetInteger(POSITION_MAGIC) != InpMagicNumber)
+         continue;
+
+      string sym      = PositionGetString(POSITION_SYMBOL);
+      long   posType  = PositionGetInteger(POSITION_TYPE);
+      double pOpen    = PositionGetDouble(POSITION_PRICE_OPEN);
+      double sl       = PositionGetDouble(POSITION_SL);
+      double tp       = PositionGetDouble(POSITION_TP);
+      datetime openTs = (datetime)PositionGetInteger(POSITION_TIME);
+
+      if(tp <= 0.0)
+         continue;
+
+      double initialR = MathAbs(tp - pOpen) / 2.0;
+      double point    = SymbolInfoDouble(sym, SYMBOL_POINT);
+      if(point <= 0.0 || initialR <= point)
+         continue;
+
+      int    digits    = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
+      double ask       = SymbolInfoDouble(sym, SYMBOL_ASK);
+      double bid       = SymbolInfoDouble(sym, SYMBOL_BID);
+      double spreadPts = MathMax(0.0, ask - bid);
+      double curPrice  = (posType == POSITION_TYPE_BUY) ? bid : ask;
+      double curMove   = (posType == POSITION_TYPE_BUY) ? (curPrice - pOpen) : (pOpen - curPrice);
+      double currentR  = curMove / initialR;
+
+      if(InpMaxHoldHours > 0 && (now - openTs) >= (InpMaxHoldHours * 3600) && currentR < 0.5)
+      {
+         ExtTrade.PositionClose(ticket);
+         continue;
+      }
+
+      int    stopsLvl   = (int)SymbolInfoInteger(sym, SYMBOL_TRADE_STOPS_LEVEL);
+      int    freezeLvl  = (int)SymbolInfoInteger(sym, SYMBOL_TRADE_FREEZE_LEVEL);
+      double minDist    = (double)(MathMax(stopsLvl, freezeLvl) + 3) * point;
+      double newSl      = sl;
+
+      if(posType == POSITION_TYPE_BUY)
+      {
+         if(InpEnableBreakeven && currentR >= InpBreakevenR)
+         {
+            double beSl = NormalizeDouble(pOpen + MathMin(spreadPts, 0.1 * initialR), digits);
+            if(beSl > newSl && beSl < (bid - minDist))
+               newSl = beSl;
+         }
+         if(InpEnableTrailing && currentR >= InpTrailStartR)
+         {
+            double trailCand = NormalizeDouble(bid - (InpTrailDistanceR * initialR), digits);
+            if(trailCand > newSl && trailCand < (bid - minDist))
+               newSl = trailCand;
+         }
+         if(newSl > (sl + 2.0 * point))
+            ExtTrade.PositionModify(ticket, newSl, tp);
+      }
+      else if(posType == POSITION_TYPE_SELL)
+      {
+         if(InpEnableBreakeven && currentR >= InpBreakevenR)
+         {
+            double beSl = NormalizeDouble(pOpen - MathMin(spreadPts, 0.1 * initialR), digits);
+            if((newSl == 0.0 || beSl < newSl) && beSl > (ask + minDist))
+               newSl = beSl;
+         }
+         if(InpEnableTrailing && currentR >= InpTrailStartR)
+         {
+            double trailCand = NormalizeDouble(ask + (InpTrailDistanceR * initialR), digits);
+            if((newSl == 0.0 || trailCand < newSl) && trailCand > (ask + minDist))
+               newSl = trailCand;
+         }
+         if(newSl > 0.0 && (sl == 0.0 || newSl < (sl - 2.0 * point)))
+            ExtTrade.PositionModify(ticket, newSl, tp);
+      }
+   }
 }
 
 //+------------------------------------------------------------------+
@@ -397,12 +655,18 @@ int OnInit()
    ExtTrade.SetExpertMagicNumber(InpMagicNumber);
    for(int i = 0; i < ArraySize(SymbolsToExport); i++)
    {
-      ExportHistory(SymbolsToExport[i], CanonicalNames[i], PERIOD_H1, "H1");
-      ExportHistory(SymbolsToExport[i], CanonicalNames[i], PERIOD_H4, "H4");
+      string brokerSym = ResolveBrokerSymbol(CanonicalNames[i]);
+      if(brokerSym != "")
+      {
+         ExportHistory(brokerSym, CanonicalNames[i], PERIOD_H1, "H1");
+         ExportHistory(brokerSym, CanonicalNames[i], PERIOD_H4, "H4");
+      }
    }
+   ExportSymbolSpecs();
    ExportAccountAndPositions();
+   ExportClosedTrades();
    EventSetTimer(InpTimerSeconds);
-   Print("MeroTradeBridgeEA v2.00 initialized. Per-order queue, live position sync, and H1/H4 refresh active.");
+   Print("MeroTradeBridgeEA v3.00 initialized. Active BE/Trailing/TimeStop, live specs, and closed-deal feedback active.");
    return(INIT_SUCCEEDED);
 }
 
@@ -413,23 +677,44 @@ void OnDeinit(const int reason)
 
 void OnTimer()
 {
-   static datetime lastH1Export = 0;
-   static datetime lastH4Export = 0;
+   static datetime lastH1Export     = 0;
+   static datetime lastH4Export     = 0;
+   static datetime lastSpecExport   = 0;
+   static datetime lastClosedExport = 0;
 
    ProcessOrderInbox();
+   ManageOpenPositions();
    ExportAccountAndPositions();
 
    datetime now = TimeCurrent();
+   if(lastSpecExport == 0 || (now - lastSpecExport) >= 15)
+   {
+      ExportSymbolSpecs();
+      lastSpecExport = now;
+   }
+   if(lastClosedExport == 0 || (now - lastClosedExport) >= 30)
+   {
+      ExportClosedTrades();
+      lastClosedExport = now;
+   }
    if(lastH1Export == 0 || (now - lastH1Export) >= InpCandleRefreshSec)
    {
       for(int i = 0; i < ArraySize(SymbolsToExport); i++)
-         ExportHistory(SymbolsToExport[i], CanonicalNames[i], PERIOD_H1, "H1");
+      {
+         string brokerSym = ResolveBrokerSymbol(CanonicalNames[i]);
+         if(brokerSym != "")
+            ExportHistory(brokerSym, CanonicalNames[i], PERIOD_H1, "H1");
+      }
       lastH1Export = now;
    }
    if(lastH4Export == 0 || (now - lastH4Export) >= 300)
    {
       for(int i = 0; i < ArraySize(SymbolsToExport); i++)
-         ExportHistory(SymbolsToExport[i], CanonicalNames[i], PERIOD_H4, "H4");
+      {
+         string brokerSym = ResolveBrokerSymbol(CanonicalNames[i]);
+         if(brokerSym != "")
+            ExportHistory(brokerSym, CanonicalNames[i], PERIOD_H4, "H4");
+      }
       lastH4Export = now;
    }
 }

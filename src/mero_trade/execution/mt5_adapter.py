@@ -8,14 +8,22 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from mero_trade.config import MT5_BRIDGE_DIR
+from mero_trade.config import ALL_INSTRUMENTS, MT5_BRIDGE_DIR
 from mero_trade.data.mt5_client import HAS_MT5_PKG, get_mt5_common_files_dir, mt5
 from mero_trade.execution.broker_base import BrokerAdapter
-from mero_trade.execution.risk import AccountState, ExecutionMode, OrderDecision, TradeSignal
+from mero_trade.execution.feedback import TradeFeedbackEngine
+from mero_trade.execution.risk import (
+    AccountState,
+    ExecutionMode,
+    LiveSymbolSpec,
+    OrderDecision,
+    RiskManager,
+    TradeSignal,
+)
 
 
 class MT5BrokerAdapter(BrokerAdapter):
-    """Production & Demo MT5 adapter supporting per-order queue files and live MT5 position/balance sync."""
+    """Production & Demo MT5 adapter supporting per-order queue files, persisted risk state, and live feedback."""
 
     MAGIC_NUMBER = 20261123
 
@@ -24,6 +32,8 @@ class MT5BrokerAdapter(BrokerAdapter):
         bridge_dir: Optional[Path] = None,
         allow_live_trading: bool = False,
         account_state: Optional[AccountState] = None,
+        risk_manager: Optional[RiskManager] = None,
+        feedback_engine: Optional[TradeFeedbackEngine] = None,
     ) -> None:
         common = get_mt5_common_files_dir()
         candidate = bridge_dir or ((common / "mero_trade") if common else MT5_BRIDGE_DIR)
@@ -44,15 +54,98 @@ class MT5BrokerAdapter(BrokerAdapter):
 
         self.allow_live_trading = allow_live_trading
         self.account_state = account_state or AccountState()
+        self.risk_manager = risk_manager or RiskManager()
+        self.feedback_engine = feedback_engine or TradeFeedbackEngine(
+            bridge_dir=self.bridge_dir,
+            cooldown_consecutive_losses=self.risk_manager.config.cooldown_consecutive_losses,
+            cooldown_hours=self.risk_manager.config.cooldown_hours,
+        )
+
         self.pending_approvals: Dict[str, OrderDecision] = {}
+        self._pending_created_at: Dict[str, float] = {}
         self.active_orders: Dict[str, Dict[str, Any]] = {}
         self.mt5_positions_detail: List[Dict[str, Any]] = []
+        self.live_symbol_specs: Dict[str, LiveSymbolSpec] = {}
         self.audit_log: List[Dict[str, Any]] = []
         self._recently_dispatched_ts: Dict[str, float] = {}
         self._last_daily_reset_date: Optional[str] = None
         self._has_synced_once: bool = False
         self._pending_store_path = self.bridge_dir / "pending_approvals.json"
+        self._risk_state_path = self.bridge_dir / "risk_state.json"
+
+        self._load_risk_state()
         self._load_persisted_pending()
+        self.load_live_symbol_specs()
+
+    def _load_risk_state(self) -> None:
+        if not self._risk_state_path.exists():
+            return
+        try:
+            data = json.loads(self._risk_state_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and "peak_equity" in data:
+                self.account_state.starting_balance = float(data.get("starting_balance", self.account_state.starting_balance))
+                self.account_state.peak_equity = float(data.get("peak_equity", self.account_state.peak_equity))
+                self.account_state.daily_start_equity = float(
+                    data.get("daily_start_equity", self.account_state.daily_start_equity)
+                )
+                self._last_daily_reset_date = data.get("last_daily_reset_date")
+                self.account_state.kill_switch_engaged = bool(
+                    data.get("kill_switch_engaged", self.account_state.kill_switch_engaged)
+                )
+                self._has_synced_once = True
+        except (OSError, ValueError):
+            pass
+
+    def _save_risk_state(self) -> None:
+        try:
+            payload = {
+                "starting_balance": round(float(self.account_state.starting_balance), 2),
+                "current_equity": round(float(self.account_state.current_equity), 2),
+                "peak_equity": round(float(self.account_state.peak_equity), 2),
+                "daily_start_equity": round(float(self.account_state.daily_start_equity), 2),
+                "last_daily_reset_date": self._last_daily_reset_date,
+                "kill_switch_engaged": bool(self.account_state.kill_switch_engaged),
+                "updated_epoch": int(time.time()),
+            }
+            self._risk_state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+
+    def load_live_symbol_specs(self) -> Dict[str, LiveSymbolSpec]:
+        """Load live bid/ask/spread and broker contract specs exported by MeroTradeBridgeEA."""
+        specs_file = self.bridge_dir / "symbol_specs.csv"
+        if not specs_file.exists():
+            return self.live_symbol_specs
+        loaded: Dict[str, LiveSymbolSpec] = {}
+        try:
+            with open(specs_file, "r", newline="", encoding="utf-8") as f:
+                for row in csv.DictReader(f):
+                    canon = str(row.get("canonical_symbol", "")).strip()
+                    if not canon:
+                        continue
+                    loaded[canon] = LiveSymbolSpec(
+                        symbol=canon,
+                        bid=float(row.get("bid", 0.0) or 0.0),
+                        ask=float(row.get("ask", 0.0) or 0.0),
+                        spread_points=float(row.get("spread_points", 0.0) or 0.0),
+                        point=float(row.get("point", 0.0) or 0.0),
+                        tick_value=float(row.get("tick_value", 0.0) or 0.0),
+                        tick_size=float(row.get("tick_size", 0.0) or 0.0),
+                        contract_size=float(row.get("contract_size", 1.0) or 1.0),
+                        min_lot=float(row.get("min_lot", 0.01) or 0.01),
+                        lot_step=float(row.get("lot_step", 0.01) or 0.01),
+                        max_lot=float(row.get("max_lot", 50.0) or 50.0),
+                    )
+            if loaded:
+                self.live_symbol_specs = loaded
+        except (OSError, ValueError):
+            pass
+        return self.live_symbol_specs
+
+    def get_live_symbol_spec(self, symbol: str) -> Optional[LiveSymbolSpec]:
+        """Return the latest MT5 LiveSymbolSpec snapshot for symbol if exported."""
+        self.load_live_symbol_specs()
+        return self.live_symbol_specs.get(symbol)
 
     def _save_persisted_pending(self) -> None:
         try:
@@ -60,6 +153,7 @@ class MT5BrokerAdapter(BrokerAdapter):
             serializable = {}
             for oid, dec in self.pending_approvals.items():
                 serializable[oid] = {
+                    "created_at": self._pending_created_at.get(oid, time.time()),
                     "approved": dec.approved,
                     "mode": dec.mode.value,
                     "reason": dec.reason,
@@ -75,6 +169,11 @@ class MT5BrokerAdapter(BrokerAdapter):
                         "strategy_id": dec.signal.strategy_id,
                         "regime_label": dec.signal.regime_label,
                         "notes": dec.signal.notes,
+                        "conviction_tier": dec.signal.conviction_tier,
+                        "atr": dec.signal.atr,
+                        "h4_trend": dec.signal.h4_trend,
+                        "tp_hit_prob": dec.signal.tp_hit_prob,
+                        "expected_r": dec.signal.expected_r,
                     },
                 }
             self._pending_store_path.write_text(json.dumps(serializable, indent=2), encoding="utf-8")
@@ -87,8 +186,23 @@ class MT5BrokerAdapter(BrokerAdapter):
         try:
             data = json.loads(self._pending_store_path.read_text(encoding="utf-8"))
             for oid, item in data.items():
-                sig_d = item["signal"]
-                sig = TradeSignal(**sig_d)
+                sig_d = dict(item["signal"])
+                sig = TradeSignal(
+                    symbol=str(sig_d["symbol"]),
+                    direction=int(sig_d["direction"]),
+                    entry_price=float(sig_d["entry_price"]),
+                    stop_loss=float(sig_d["stop_loss"]),
+                    take_profit=float(sig_d["take_profit"]),
+                    confidence=float(sig_d["confidence"]),
+                    strategy_id=str(sig_d["strategy_id"]),
+                    regime_label=str(sig_d.get("regime_label", "regime_0")),
+                    notes=str(sig_d.get("notes", "")),
+                    conviction_tier=str(sig_d.get("conviction_tier", "A_PLUS")),
+                    atr=float(sig_d.get("atr", 0.0)),
+                    h4_trend=int(sig_d.get("h4_trend", 0)),
+                    tp_hit_prob=float(sig_d.get("tp_hit_prob", 0.0)),
+                    expected_r=float(sig_d.get("expected_r", 0.0)),
+                )
                 self.pending_approvals[oid] = OrderDecision(
                     approved=bool(item["approved"]),
                     mode=ExecutionMode(item["mode"]),
@@ -97,6 +211,7 @@ class MT5BrokerAdapter(BrokerAdapter):
                     risk_amount_currency=float(item["risk_amount_currency"]),
                     signal=sig,
                 )
+                self._pending_created_at[oid] = float(item.get("created_at", time.time()))
         except Exception:
             pass
 
@@ -203,6 +318,9 @@ class MT5BrokerAdapter(BrokerAdapter):
             except (OSError, ValueError, KeyError):
                 pass
 
+        self.load_live_symbol_specs()
+        feedback_sync = self.feedback_engine.sync_closed_trades()
+
         synced_pos = False
         live_positions: List[Dict[str, Any]] = []
         live_symbols: set[str] = set()
@@ -237,6 +355,28 @@ class MT5BrokerAdapter(BrokerAdapter):
                             "comment": comment_val,
                         }
                     )
+                    sl_at_be = (
+                        sl_val > 0.0
+                        and ((pos_type == "BUY" and sl_val >= p_open) or (pos_type == "SELL" and sl_val <= p_open))
+                    )
+                    if sl_at_be:
+                        est_risk = 0.0
+                    elif canon_sym in self.account_state.open_risk_by_symbol:
+                        est_risk = float(self.account_state.open_risk_by_symbol[canon_sym])
+                    elif sl_val > 0.0:
+                        live_sp = self.live_symbol_specs.get(canon_sym)
+                        cfg_sp = ALL_INSTRUMENTS.get(canon_sym)
+                        if live_sp and live_sp.tick_value > 0.0 and live_sp.tick_size > 0.0:
+                            val_pt = live_sp.tick_value / live_sp.tick_size
+                        elif cfg_sp is not None:
+                            val_pt = cfg_sp.contract_size
+                        else:
+                            val_pt = 1.0
+                        est_risk = round(abs(p_open - sl_val) * vol * val_pt, 2)
+                    else:
+                        est_risk = 0.0
+                    self.account_state.open_risk_by_symbol[canon_sym] = est_risk
+
                     if canon_sym not in self.account_state.open_positions:
                         self.account_state.open_positions[canon_sym] = TradeSignal(
                             symbol=canon_sym,
@@ -271,8 +411,12 @@ class MT5BrokerAdapter(BrokerAdapter):
                     dispatched_at = self._recently_dispatched_ts.get(sym, 0.0)
                     if (now - dispatched_at) >= grace_period_sec:
                         self.account_state.open_positions.pop(sym, None)
+                        self.account_state.open_risk_by_symbol.pop(sym, None)
                         self.active_orders.pop(sym, None)
                         self._recently_dispatched_ts.pop(sym, None)
+
+        if synced_acc:
+            self._save_risk_state()
 
         self.mt5_positions_detail = live_positions
         return {
@@ -283,7 +427,9 @@ class MT5BrokerAdapter(BrokerAdapter):
             "equity": equity,
             "margin_free": margin_free,
             "open_positions_count": len(self.account_state.open_positions),
+            "open_risk_total": round(sum(self.account_state.open_risk_by_symbol.values()), 2),
             "positions": live_positions,
+            "feedback_sync": feedback_sync,
         }
 
     def _execute_on_mt5(self, order_id: str, decision: OrderDecision) -> Dict[str, Any]:
@@ -330,6 +476,16 @@ class MT5BrokerAdapter(BrokerAdapter):
         self._recently_dispatched_ts[decision.signal.symbol] = time.time()
         self.active_orders[decision.signal.symbol] = rec
         self.account_state.open_positions[decision.signal.symbol] = decision.signal
+        self.account_state.open_risk_by_symbol[decision.signal.symbol] = float(decision.risk_amount_currency)
+        self.feedback_engine.register_order(
+            order_id=order_id,
+            symbol=decision.signal.symbol,
+            strategy_id=decision.signal.strategy_id,
+            conviction_tier=decision.signal.conviction_tier,
+            entry_price=decision.signal.entry_price,
+            sl=decision.signal.stop_loss,
+            tp=decision.signal.take_profit,
+        )
         self.audit_log.append(rec)
         return rec
 
@@ -365,6 +521,7 @@ class MT5BrokerAdapter(BrokerAdapter):
 
         if decision.mode == ExecutionMode.SEMI_AUTO:
             self.pending_approvals[order_id] = decision
+            self._pending_created_at[order_id] = time.time()
             self._save_persisted_pending()
             rec = {
                 "order_id": order_id,
@@ -384,7 +541,7 @@ class MT5BrokerAdapter(BrokerAdapter):
         return self._execute_on_mt5(order_id, decision)
 
     def approve_pending_order(self, order_id: str) -> Dict[str, Any]:
-        """Called when the user clicks [Approve & Execute] in Telegram or the Web Dashboard."""
+        """Re-validate TTL, price drift, cooldowns, and RiskManager limits before executing an approved order."""
         if self.account_state.kill_switch_engaged:
             return {
                 "order_id": order_id,
@@ -393,15 +550,75 @@ class MT5BrokerAdapter(BrokerAdapter):
             }
         if order_id not in self.pending_approvals:
             return {"order_id": order_id, "status": "NOT_FOUND_OR_ALREADY_PROCESSED"}
-        decision = self.pending_approvals.pop(order_id)
+
+        decision = self.pending_approvals[order_id]
+        created_at = self._pending_created_at.get(order_id, time.time())
+        age_sec = time.time() - created_at
+        if age_sec > float(self.risk_manager.config.signal_ttl_sec):
+            self.pending_approvals.pop(order_id, None)
+            self._pending_created_at.pop(order_id, None)
+            self._save_persisted_pending()
+            rec = {
+                "order_id": order_id,
+                "status": "EXPIRED_SIGNAL_TTL",
+                "symbol": decision.signal.symbol,
+                "reason": f"Pending signal expired after {int(age_sec // 60)}m (limit {self.risk_manager.config.signal_ttl_sec // 60}m).",
+            }
+            self.audit_log.append(rec)
+            return rec
+
+        live_spec = self.get_live_symbol_spec(decision.signal.symbol)
+        if live_spec is not None and decision.signal.atr > 0.0:
+            live_px = live_spec.ask if decision.signal.direction == 1 else live_spec.bid
+            max_drift = decision.signal.atr * self.risk_manager.config.max_entry_drift_atr
+            if live_px > 0.0 and abs(live_px - decision.signal.entry_price) > max_drift:
+                self.pending_approvals.pop(order_id, None)
+                self._pending_created_at.pop(order_id, None)
+                self._save_persisted_pending()
+                rec = {
+                    "order_id": order_id,
+                    "status": "EXPIRED_PRICE_DRIFT",
+                    "symbol": decision.signal.symbol,
+                    "reason": (
+                        f"Price moved too far since signal ({live_px} vs {decision.signal.entry_price}; "
+                        f"limit {max_drift:.4f})."
+                    ),
+                }
+                self.audit_log.append(rec)
+                return rec
+
+        in_cd, cd_reason = self.feedback_engine.is_in_cooldown(decision.signal.symbol, decision.signal.strategy_id)
+        recheck = self.risk_manager.evaluate_signal(
+            decision.signal,
+            self.account_state,
+            mode=decision.mode,
+            live_spec=live_spec,
+            cooldown_reason=cd_reason if in_cd else None,
+        )
+        if not recheck.approved:
+            self.pending_approvals.pop(order_id, None)
+            self._pending_created_at.pop(order_id, None)
+            self._save_persisted_pending()
+            rec = {
+                "order_id": order_id,
+                "status": "BLOCKED_BY_RISK",
+                "symbol": decision.signal.symbol,
+                "reason": recheck.reason,
+            }
+            self.audit_log.append(rec)
+            return rec
+
+        self.pending_approvals.pop(order_id, None)
+        self._pending_created_at.pop(order_id, None)
         self._save_persisted_pending()
-        return self._execute_on_mt5(order_id, decision)
+        return self._execute_on_mt5(order_id, recheck)
 
     def reject_pending_order(self, order_id: str) -> Dict[str, Any]:
         """Called when the user clicks [Reject Signal] in Telegram or the Web Dashboard."""
         if order_id not in self.pending_approvals:
             return {"order_id": order_id, "status": "NOT_FOUND_OR_ALREADY_PROCESSED"}
         decision = self.pending_approvals.pop(order_id)
+        self._pending_created_at.pop(order_id, None)
         self._save_persisted_pending()
         rec = {
             "order_id": order_id,
@@ -417,10 +634,13 @@ class MT5BrokerAdapter(BrokerAdapter):
         cancelled_pending = len(self.pending_approvals)
         closed_active = len(self.active_orders)
         self.pending_approvals.clear()
+        self._pending_created_at.clear()
         self._save_persisted_pending()
         self.active_orders.clear()
         self.account_state.open_positions.clear()
+        self.account_state.open_risk_by_symbol.clear()
         self._recently_dispatched_ts.clear()
+        self._save_risk_state()
 
         kill_id = f"KILL-{uuid.uuid4().hex[:6].upper()}"
         self._write_ea_inbox_command(kill_id, "KILL_SWITCH", "ALL", 0.0, 0.0, 0.0)
@@ -439,6 +659,7 @@ class MT5BrokerAdapter(BrokerAdapter):
         """Disengage the kill switch so new signals and approvals can resume."""
         was_engaged = self.account_state.kill_switch_engaged
         self.account_state.kill_switch_engaged = False
+        self._save_risk_state()
         rec = {
             "status": "TRADING_RESUMED",
             "was_kill_switch_engaged": was_engaged,

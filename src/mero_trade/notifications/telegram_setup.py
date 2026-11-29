@@ -6,6 +6,7 @@ import logging
 import os
 import shutil
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -23,13 +24,29 @@ logger = logging.getLogger("mero_trade.telegram_setup")
 
 def _tg_api_call(token: str, method: str, payload: Optional[Dict[str, Any]] = None, timeout: int = 8) -> Dict[str, Any]:
     url = f"https://api.telegram.org/bot{token}/{method}"
-    if payload is not None:
-        data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
-    else:
-        req = urllib.request.Request(url)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Content-Type": "application/json"} if payload is not None else {}
+    last_exc: Optional[Exception] = None
+    for backoff in (0.6, 1.5, 0.0):
+        req = urllib.request.Request(url, data=data, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if exc.code == 429 and backoff > 0.0:
+                time.sleep(backoff)
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_exc = exc
+            if backoff > 0.0:
+                time.sleep(backoff)
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("Telegram API call failed unexpectedly.")
 
 
 def _clear_inline_keyboard(token: str, chat_id: str, message_id: Optional[int]) -> None:
@@ -99,7 +116,7 @@ MT5_RETCODE_HINTS: Dict[str, str] = {
 
 def format_mt5_ack_explanation(ack: Optional[str]) -> str:
     if not ack:
-        return "⏳ Pending EA timer poll (ensure MeroTradeBridgeEA v2.00 is attached to 1 open chart)."
+        return "⏳ Pending EA timer poll (ensure MeroTradeBridgeEA v3.00 is attached to 1 open chart)."
     for code, hint in MT5_RETCODE_HINTS.items():
         if code in ack:
             return f"<code>{ack}</code>\n{hint}"
@@ -139,19 +156,22 @@ def build_welcome_html(
     equity_str = f"${sync_info['equity']:,.2f}" if sync_info and sync_info.get("synced") else "Syncing with MT5..."
     open_cnt = sync_info.get("open_positions_count", 0) if sync_info else 0
     return (
-        f"<b>🤖 Mero Trade AI &amp; MT5 Control (@{bot_username})</b>\n"
+        f"<b>🤖 Mero Trade v3.00 AI &amp; MT5 Control (@{bot_username})</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"✅ <b>Deriv MT5 Bridge:</b> <code>MeroTradeBridgeEA v2.00</code> (Per-Order Queue)\n"
+        f"✅ <b>Deriv MT5 Bridge:</b> <code>MeroTradeBridgeEA v3.00</code> (BE/Trailing + Feedback)\n"
+        f"✅ <b>Engine:</b> <code>H4+H1 Confluence</code> | <code>Triple-Barrier Calibrated AI</code>\n"
         f"✅ <b>Execution Mode:</b> <code>{mode.value}</code>\n"
         f"✅ <b>Demo Equity:</b> <code>{equity_str}</code> | <b>Open Slots:</b> <code>{open_cnt}/{max_positions}</code>\n"
-        f"✅ <b>H1 Portfolio:</b> {portfolio_str}\n"
-        f"✅ <b>Risk Guardrails:</b> <code>0.5%</code>/trade | <code>3.0%</code> daily cap | <code>10.0%</code> max DD\n"
+        f"✅ <b>Portfolio:</b> {portfolio_str}\n"
+        f"✅ <b>Risk Guardrails:</b> <code>0.25%–0.50%</code>/trade | <code>2.5%</code> max heat | <code>3.0%</code> daily cap | <code>10.0%</code> DD\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"<b>Commands:</b>\n"
-        f"• /scan — Run live H1 AI &amp; strategy scan across all 6 symbols\n"
-        f"• /signal [SYMBOL] — Generate a risk-sized H1 card (e.g. <code>/signal XAUUSD</code>)\n"
+        f"• /scan — Multi-timeframe H4+H1 AI &amp; strategy scan\n"
+        f"• /signal [SYMBOL] — Evaluate H4+H1 setup (e.g. <code>/signal XAUUSD</code>)\n"
+        f"• /status — Live balance, portfolio heat, open trades &amp; cooldowns\n"
+        f"• /performance — Closed-trade win rate, PnL &amp; strategy feedback\n"
+        f"• /reset_cooldown — Clear strategy loss cooldown locks\n"
         f"• /mode [semi|auto|signal] — Switch execution mode\n"
-        f"• /status — Live MT5 balance, equity &amp; open positions (up to {max_positions})\n"
         f"• /kill — Request Emergency Kill Switch (2-step confirmation required)\n"
         f"• /resume — Re-enable trading after a Kill Switch"
     )
@@ -159,24 +179,25 @@ def build_welcome_html(
 
 def format_scan_summary_html(candidates: List[LiveSignalCandidate]) -> str:
     lines = [
-        "<b>🔎 LIVE DERIV MT5 H1 AI &amp; STRATEGY SCAN</b>",
+        "<b>🔎 LIVE DERIV MT5 H4+H1 AI &amp; STRATEGY SCAN</b>",
         "━━━━━━━━━━━━━━━━━━━━",
     ]
     for cand in candidates:
         decimals = 5 if cand.symbol == "EURUSD" else (1 if cand.symbol == "stpRNG" else 2)
+        h4_icon = "H4↑" if cand.h4_trend == 1 else ("H4↓" if cand.h4_trend == -1 else "H4↔")
+        tier_tag = " [A+]" if cand.conviction_tier == "A_PLUS" else (" [STD]" if cand.conviction_tier == "STANDARD" else "")
         if cand.direction == 1:
-            sig_badge = "🟢 BUY"
+            sig_badge = f"🟢 BUY{tier_tag}"
         elif cand.direction == -1:
-            sig_badge = "🔴 SELL"
+            sig_badge = f"🔴 SELL{tier_tag}"
         else:
-            sig_badge = "⚪ NEUTRAL"
+            sig_badge = f"⚪ {cand.strategy_id}"
         lines.append(
-            f"• <b>{cand.symbol}</b> {sig_badge} | Price <code>{cand.entry_price:.{decimals}f}</code> | "
-            f"ATR <code>{cand.atr:.{decimals}f}</code> | AI P(Up) <b>{cand.ai_prob_up:.1%}</b> | "
-            f"<code>{cand.regime_label}</code> — /signal_{cand.symbol}"
+            f"• <b>{cand.symbol}</b> {sig_badge} | <code>{h4_icon}</code> ADX <code>{cand.adx_14:.0f}</code> | "
+            f"Price <code>{cand.entry_price:.{decimals}f}</code> | TP Prob <b>{cand.tp_hit_prob:.1%}</b> — /signal_{cand.symbol}"
         )
     lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append("<i>Tap any <code>/signal_SYMBOL</code> link above to queue a risk-sized H1 Demo order.</i>")
+    lines.append("<i>Tap any <code>/signal_SYMBOL</code> link to check H4+H1 confluence (neutral bars will not force trades).</i>")
     return "\n".join(lines)
 
 
@@ -203,18 +224,26 @@ def format_status_html(
     else:
         pos_lines.append("  • None")
 
-    sync_badge = "Live MT5 Synced" if sync_info.get("synced") else "Local State (waiting for EA v2.00 export)"
+    heat_used = sum(float(v) for k, v in state.open_risk_by_symbol.items() if k in state.open_positions)
+    max_heat = state.current_equity * rm.config.max_portfolio_heat_pct
+    perf = adapter.feedback_engine.get_performance_summary()
+    cd_cnt = len(perf["active_cooldowns"])
+
+    sync_badge = "Live MT5 Synced" if sync_info.get("synced") else "Local State (waiting for EA v3.00 export)"
     return (
-        f"<b>📈 MERO TRADE ACCOUNT STATUS</b>\n"
+        f"<b>📈 MERO TRADE v3.00 ACCOUNT STATUS</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"<b>Sync Source:</b> <code>{sync_badge}</code>\n"
         f"<b>Execution Mode:</b> <code>{mode.value}</code>\n"
         f"<b>Balance / Equity:</b> <code>${sync_info.get('balance', state.starting_balance):,.2f}</code> / "
         f"<code>${state.current_equity:,.2f}</code>\n"
         f"<b>Free Margin:</b> <code>${sync_info.get('margin_free', state.current_equity):,.2f}</code>\n"
+        f"<b>Portfolio Heat:</b> <code>${heat_used:.2f} / ${max_heat:.2f}</code>\n"
         f"<b>Concurrent Positions:</b> <code>{open_cnt} / {max_pos}</code>\n"
         + "\n".join(pos_lines)
-        + f"\n<b>Pending Approvals:</b> <code>{list(adapter.pending_approvals.keys()) or 'None'}</code>\n"
+        + f"\n<b>Closed Deals:</b> <code>{perf['wins']}W/{perf['losses']}L (${perf['net_pnl']:+.2f})</code> | "
+        f"<b>Cooldowns:</b> <code>{cd_cnt}</code>\n"
+        f"<b>Pending Approvals:</b> <code>{list(adapter.pending_approvals.keys()) or 'None'}</code>\n"
         f"<b>Kill Switch Engaged:</b> <code>{state.kill_switch_engaged}</code>"
     )
 
@@ -233,7 +262,15 @@ def dispatch_candidate_to_bot(
 ) -> Dict[str, Any]:
     """Evaluate a LiveSignalCandidate through RiskManager, publish approved signals to Telegram, and handle FULL_AUTO MT5 sync."""
     sig = scanner.to_trade_signal(cand)
-    decision = rm.evaluate_signal(sig, state, mode=mode)
+    live_spec = adapter.get_live_symbol_spec(cand.symbol)
+    in_cd, cd_reason = adapter.feedback_engine.is_in_cooldown(cand.symbol, cand.strategy_id)
+    decision = rm.evaluate_signal(
+        sig,
+        state,
+        mode=mode,
+        live_spec=live_spec,
+        cooldown_reason=(cd_reason if in_cd else None),
+    )
 
     if not decision.approved:
         order_rec = adapter.dispatch_decision(decision)
@@ -300,9 +337,9 @@ def run_telegram_bot_service(
 
     state = AccountState()
     rm = RiskManager()
-    adapter = MT5BrokerAdapter(account_state=state, allow_live_trading=False)
+    adapter = MT5BrokerAdapter(account_state=state, allow_live_trading=False, risk_manager=rm)
     bot = TelegramSignalBot(adapter=adapter, bot_token=token, chat_id=chat_id)
-    scanner = LiveH1Scanner(bridge_dir=adapter.bridge_dir)
+    scanner = LiveH1Scanner(bridge_dir=adapter.bridge_dir, risk_config=rm.config)
     current_mode = ExecutionMode.SEMI_AUTO
 
     sync_info = adapter.sync_account_state()
@@ -356,9 +393,23 @@ def run_telegram_bot_service(
     )
     end_time = float("inf") if daemon else (time.time() + listen_seconds)
     last_scan_ts = 0.0
+    last_digest_date = time.strftime("%Y-%m-%d", time.gmtime())
 
     while time.time() < end_time:
         now = time.time()
+        today_utc = time.strftime("%Y-%m-%d", time.gmtime())
+        if daemon and today_utc != last_digest_date:
+            try:
+                adapter.sync_account_state()
+                digest_html = (
+                    "📅 <b>MERO TRADE DAILY P&amp;L DIGEST</b>\n"
+                    + adapter.feedback_engine.format_performance_html()
+                )
+                _tg_api_call(token, "sendMessage", {"chat_id": chat_id, "text": digest_html, "parse_mode": "HTML"})
+            except Exception as exc:
+                logger.warning("Daily digest error: %s", exc)
+            last_digest_date = today_utc
+
         if (now - last_scan_ts) >= scan_interval_sec:
             try:
                 adapter.sync_account_state()
@@ -435,6 +486,12 @@ def run_telegram_bot_service(
                         )
                     elif status == "BLOCKED_KILL_SWITCH_ENGAGED":
                         reply_html = "⚠️ <b>Order Blocked:</b> Kill switch is currently engaged. Send /resume first."
+                    elif status == "EXPIRED_SIGNAL_TTL":
+                        reply_html = f"⌛ <b>Signal Card Expired:</b>\n<code>{res.get('reason', 'Exceeded 45m TTL.')}</code>"
+                    elif status == "EXPIRED_PRICE_DRIFT":
+                        reply_html = f"⌛ <b>Price Moved Too Far:</b>\n<code>{res.get('reason', 'Entry drifted > 0.5x ATR.')}</code>"
+                    elif status == "BLOCKED_BY_RISK":
+                        reply_html = f"⚠️ <b>Blocked at Approval Check:</b>\n<code>{res.get('reason', 'Risk limits reached.')}</code>"
                     else:
                         status_emoji = "🚀" if "SENT_TO_MT5" in status else "ℹ️"
                         ack_line = f"\n<b>MT5 Terminal Ack:</b> {format_mt5_ack_explanation(mt5_ack)}" if mt5_ack else ""
@@ -494,18 +551,58 @@ def run_telegram_bot_service(
                                 if known.upper() == cand_str:
                                     req_sym = known
                                     break
-                        cand = scanner.analyze_symbol(req_sym, force_directional=True)
-                        dispatch_candidate_to_bot(
-                            cand=cand,
-                            scanner=scanner,
-                            rm=rm,
-                            state=state,
-                            adapter=adapter,
-                            bot=bot,
-                            mode=current_mode,
-                            token=token,
-                            chat_id=chat_id,
-                            notify_if_blocked=True,
+                        cand = scanner.analyze_symbol(req_sym, force_directional=False)
+                        if cand.direction == 0:
+                            _tg_api_call(
+                                token,
+                                "sendMessage",
+                                {
+                                    "chat_id": chat_id,
+                                    "text": (
+                                        f"⚪ <b>{cand.symbol} — NEUTRAL (No Trade)</b>\n"
+                                        f"<b>Reason:</b> <code>{cand.strategy_id}</code>\n"
+                                        f"<b>H4 Bias:</b> <code>{cand.h4_label}</code> | <b>ADX:</b> <code>{cand.adx_14:.1f}</code>\n"
+                                        f"<b>TP-Hit Prob:</b> <code>{cand.tp_hit_prob:.1%}</code> | "
+                                        f"<b>Exp R:</b> <code>{cand.expected_r:+.2f}R</code>\n"
+                                        "<i>Waiting for clean H4+H1 confluence rather than forcing a trade.</i>"
+                                    ),
+                                    "parse_mode": "HTML",
+                                },
+                            )
+                        else:
+                            dispatch_candidate_to_bot(
+                                cand=cand,
+                                scanner=scanner,
+                                rm=rm,
+                                state=state,
+                                adapter=adapter,
+                                bot=bot,
+                                mode=current_mode,
+                                token=token,
+                                chat_id=chat_id,
+                                notify_if_blocked=True,
+                            )
+                    elif text.startswith("/performance") or text.startswith("/report"):
+                        adapter.sync_account_state()
+                        _tg_api_call(
+                            token,
+                            "sendMessage",
+                            {
+                                "chat_id": chat_id,
+                                "text": adapter.feedback_engine.format_performance_html(),
+                                "parse_mode": "HTML",
+                            },
+                        )
+                    elif text.startswith("/reset_cooldown"):
+                        cleared = adapter.feedback_engine.reset_cooldowns()
+                        _tg_api_call(
+                            token,
+                            "sendMessage",
+                            {
+                                "chat_id": chat_id,
+                                "text": f"✅ <b>Cooldowns Reset:</b> Cleared <code>{cleared}</code> active strategy mute(s).",
+                                "parse_mode": "HTML",
+                            },
                         )
                     elif text.startswith("/mode"):
                         parts = text.split()

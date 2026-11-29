@@ -42,6 +42,15 @@ FEATURE_COLUMNS: List[str] = [
     "z_ma_50",
     "bar_body_ratio",
     "streak_signed",
+    "adx_14",
+    "vol_tick_z",
+    "upper_wick_ratio",
+    "lower_wick_ratio",
+    "dist_swing_high_20",
+    "dist_swing_low_20",
+    "hour_sin",
+    "hour_cos",
+    "ema_slope_50",
 ]
 
 
@@ -83,20 +92,34 @@ def compute_rsi(closes: pd.Series, window: int = 14) -> pd.Series:
     return rsi.fillna(50.0)
 
 
-def build_feature_table(
-    df_candles: pd.DataFrame,
-    horizon_bars: int = 5,
-) -> Tuple[pd.DataFrame, Dict[str, Any]]:
-    """Construct causal technical & microstructure features and forward targets.
+def compute_adx(high: pd.Series, low: pd.Series, close: pd.Series, window: int = 14) -> pd.Series:
+    """Compute causal Wilder Average Directional Index scaled to [0.0, 1.0]."""
+    up_move = high.diff()
+    down_move = -low.diff()
+    plus_dm = up_move.where((up_move > down_move) & (up_move > 0.0), 0.0)
+    minus_dm = down_move.where((down_move > up_move) & (down_move > 0.0), 0.0)
 
-    Important: No cross-sample normalization or scaling is performed here.
-    Scaling, imputation, and regime clustering are fit strictly on the training split after splitting.
-    """
-    df = df_candles.copy().sort_values("epoch").reset_index(drop=True)
-    close = df["close"]
-    high = df["high"]
-    low = df["low"]
-    open_p = df["open"]
+    prev_close = close.shift(1)
+    tr = pd.concat(
+        [(high - low), (high - prev_close).abs(), (low - prev_close).abs()],
+        axis=1,
+    ).max(axis=1)
+    atr = tr.ewm(alpha=1.0 / window, min_periods=window, adjust=False).mean().replace(0.0, np.nan)
+    plus_di = 100.0 * (plus_dm.ewm(alpha=1.0 / window, min_periods=window, adjust=False).mean() / atr)
+    minus_di = 100.0 * (minus_dm.ewm(alpha=1.0 / window, min_periods=window, adjust=False).mean() / atr)
+    di_sum = (plus_di + minus_di).replace(0.0, np.nan)
+    dx = 100.0 * (plus_di - minus_di).abs() / di_sum
+    adx = dx.ewm(alpha=1.0 / window, min_periods=window, adjust=False).mean()
+    return (adx.fillna(20.0) / 100.0).clip(0.0, 1.0)
+
+
+def compute_feature_frame(df_candles: pd.DataFrame) -> pd.DataFrame:
+    """Compute all 26 causal technical & microstructure features plus atr_14/EMAs without dropping tail rows."""
+    df = df_candles.copy().sort_values("epoch").drop_duplicates(subset=["epoch"]).reset_index(drop=True)
+    close = df["close"].astype(float)
+    high = df["high"].astype(float)
+    low = df["low"].astype(float)
+    open_p = df["open"].astype(float)
 
     log_ret = np.log(close / close.shift(1))
     df["ret_1"] = log_ret
@@ -127,6 +150,7 @@ def build_feature_table(
         axis=1,
     ).max(axis=1)
     atr_14 = tr.rolling(14).mean()
+    df["atr_14"] = atr_14
     df["atr_norm_14"] = atr_14 / close
 
     ma_50 = close.rolling(50).mean()
@@ -137,7 +161,6 @@ def build_feature_table(
     bar_range = (high - low).replace(0.0, np.nan)
     df["bar_body_ratio"] = ((close - open_p) / bar_range).fillna(0.0)
 
-    # Signed consecutive up/down bar streak
     signs = np.sign(log_ret.fillna(0.0).to_numpy())
     streaks = np.zeros(len(signs), dtype=float)
     cur = 0.0
@@ -151,16 +174,136 @@ def build_feature_table(
         streaks[i] = cur
     df["streak_signed"] = streaks
 
+    # v3.0 features: ADX trend strength, tick volume surge, wick ratios, structure distance, session cycles, EMA slope
+    df["adx_14"] = compute_adx(high, low, close, window=14)
+    if "tick_volume" in df.columns:
+        tv = np.log1p(df["tick_volume"].astype(float).clip(lower=0.0))
+        tv_std = tv.rolling(20).std().replace(0.0, np.nan)
+        df["vol_tick_z"] = ((tv - tv.rolling(20).mean()) / tv_std).clip(-5.0, 5.0).fillna(0.0)
+    else:
+        df["vol_tick_z"] = 0.0
+
+    upper_wick = (high - np.maximum(open_p, close)).clip(lower=0.0)
+    lower_wick = (np.minimum(open_p, close) - low).clip(lower=0.0)
+    df["upper_wick_ratio"] = (upper_wick / bar_range).clip(0.0, 1.0).fillna(0.0)
+    df["lower_wick_ratio"] = (lower_wick / bar_range).clip(0.0, 1.0).fillna(0.0)
+
+    atr_safe = atr_14.where(atr_14 > 0.0, np.nan)
+    df["dist_swing_high_20"] = ((close - high.rolling(20).max()) / atr_safe).clip(-10.0, 10.0).fillna(0.0)
+    df["dist_swing_low_20"] = ((close - low.rolling(20).min()) / atr_safe).clip(-10.0, 10.0).fillna(0.0)
+
+    if "epoch" in df.columns:
+        hours = (df["epoch"].astype(float) // 3600.0) % 24.0
+        angles = 2.0 * np.pi * (hours / 24.0)
+        df["hour_sin"] = np.sin(angles)
+        df["hour_cos"] = np.cos(angles)
+    else:
+        df["hour_sin"] = 0.0
+        df["hour_cos"] = 0.0
+
+    ema_20 = close.ewm(span=20, adjust=False).mean()
+    ema_50 = close.ewm(span=50, adjust=False).mean()
+    df["ema_20"] = ema_20
+    df["ema_50"] = ema_50
+    df["ema_slope_50"] = ((ema_50 - ema_50.shift(5)) / atr_safe).clip(-10.0, 10.0).fillna(0.0)
+    return df
+
+
+def compute_triple_barrier_labels(
+    df: pd.DataFrame,
+    sl_atr_mult: float = 1.5,
+    tp_atr_mult: float = 3.0,
+    max_hold_bars: int = 12,
+    spread_points: float = 0.0,
+) -> pd.DataFrame:
+    """Compute spread-aware Triple-Barrier win/R labels for Long (+1) and Short (-1) setups."""
+    out = df.copy()
+    n = len(out)
+    high_arr = out["high"].to_numpy(dtype=float)
+    low_arr = out["low"].to_numpy(dtype=float)
+    close_arr = out["close"].to_numpy(dtype=float)
+    if "atr_14" in out.columns:
+        atr_arr = out["atr_14"].to_numpy(dtype=float)
+    else:
+        atr_arr = np.maximum(high_arr - low_arr, np.abs(close_arr) * 1e-4)
+
+    tb_long_win = np.zeros(n, dtype=int)
+    tb_short_win = np.zeros(n, dtype=int)
+    tb_long_r = np.zeros(n, dtype=float)
+    tb_short_r = np.zeros(n, dtype=float)
+    rr_target = tp_atr_mult / max(sl_atr_mult, 1e-6)
+
+    for i in range(n - 1):
+        entry = close_arr[i]
+        raw_atr = atr_arr[i]
+        if not np.isfinite(raw_atr) or raw_atr <= 0.0:
+            raw_atr = max(abs(entry) * 0.002, spread_points * 4.0, 1e-6)
+        sl_dist = max(sl_atr_mult * raw_atr, spread_points * 5.0, 1e-6)
+        tp_dist = sl_dist * rr_target
+        end_idx = min(n - 1, i + max_hold_bars)
+
+        # Long barrier path
+        l_sl = entry - sl_dist
+        l_tp = entry + tp_dist + spread_points
+        l_res = None
+        for j in range(i + 1, end_idx + 1):
+            if low_arr[j] <= l_sl:
+                l_res = -1.0
+                break
+            if high_arr[j] >= l_tp:
+                l_res = rr_target
+                break
+        if l_res is None:
+            l_res = (close_arr[end_idx] - entry - spread_points) / sl_dist
+        tb_long_r[i] = round(float(l_res), 4)
+        tb_long_win[i] = 1 if l_res > 0.0 else 0
+
+        # Short barrier path
+        s_sl = entry + sl_dist
+        s_tp = entry - tp_dist - spread_points
+        s_res = None
+        for j in range(i + 1, end_idx + 1):
+            if high_arr[j] >= s_sl:
+                s_res = -1.0
+                break
+            if low_arr[j] <= s_tp:
+                s_res = rr_target
+                break
+        if s_res is None:
+            s_res = (entry - close_arr[end_idx] - spread_points) / sl_dist
+        tb_short_r[i] = round(float(s_res), 4)
+        tb_short_win[i] = 1 if s_res > 0.0 else 0
+
+    out["tb_long_win"] = tb_long_win
+    out["tb_short_win"] = tb_short_win
+    out["tb_long_r"] = tb_long_r
+    out["tb_short_r"] = tb_short_r
+    return out
+
+
+def build_feature_table(
+    df_candles: pd.DataFrame,
+    horizon_bars: int = 5,
+    spread_points: float = 0.0,
+    max_barrier_bars: int = 12,
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """Construct causal technical & microstructure features, forward return targets, and triple-barrier labels."""
+    df = compute_feature_frame(df_candles)
+    df = compute_triple_barrier_labels(
+        df,
+        sl_atr_mult=1.5,
+        tp_atr_mult=3.0,
+        max_hold_bars=max_barrier_bars,
+        spread_points=spread_points,
+    )
+    close = df["close"].astype(float)
+
     # Forward target: price change over next horizon_bars
     df["fwd_price_change"] = close.shift(-horizon_bars) - close
     df["fwd_log_return"] = np.log(close.shift(-horizon_bars) / close)
     df["target_up"] = (df["fwd_price_change"] > 0).astype(int)
 
-    # Inspect missing/NULL values before dropping warmup/tail rows
     warmup_nulls = int(df[FEATURE_COLUMNS].isna().any(axis=1).sum())
-    missing_target_rows = int(df["fwd_price_change"].isna().sum())
-
-    # Drop tail rows without a forward target and initial rolling warmup rows (first 50 bars)
     valid_df = df.iloc[50 : len(df) - horizon_bars].copy().reset_index(drop=True)
 
     prep_report = {
@@ -171,6 +314,8 @@ def build_feature_table(
         "remaining_feature_nans_post_trim": int(valid_df[FEATURE_COLUMNS].isna().sum().sum()),
         "usable_modeling_rows": len(valid_df),
         "target_class_balance_up_pct": round(float(valid_df["target_up"].mean() * 100.0), 2),
+        "triple_barrier_long_win_pct": round(float(valid_df["tb_long_win"].mean() * 100.0), 2),
+        "triple_barrier_short_win_pct": round(float(valid_df["tb_short_win"].mean() * 100.0), 2),
     }
     return valid_df, prep_report
 
@@ -179,12 +324,20 @@ def chronological_split(
     df: pd.DataFrame,
     train_frac: float = 0.60,
     val_frac: float = 0.20,
+    embargo_bars: int = 0,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Perform strict chronological split into Train, Validation, and Test sets."""
+    """Perform strict chronological split into Train, Validation, and Test sets with optional label embargo."""
     n = len(df)
     n_train = int(n * train_frac)
     n_val = int(n * (train_frac + val_frac))
     train_df = df.iloc[:n_train].copy()
+    if embargo_bars > 0 and n > (3 * embargo_bars + 40):
+        va_start = n_train + embargo_bars
+        te_start = n_val + embargo_bars
+        if (n_val - va_start) >= 15 and (n - te_start >= 10 or te_start >= n):
+            val_df = df.iloc[va_start:n_val].copy()
+            test_df = df.iloc[te_start:].copy()
+            return train_df, val_df, test_df
     val_df = df.iloc[n_train:n_val].copy()
     test_df = df.iloc[n_val:].copy()
     return train_df, val_df, test_df

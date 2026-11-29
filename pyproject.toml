@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mero-trade"
-version = "0.1.0"
+version = "3.0.0"
 description = "Quantitative research, AI signal engine, and risk-managed execution platform for Deriv Synthetic Indices and Commodities"
 readme = "README.md"
 requires-python = ">=3.10"
