@@ -10,9 +10,10 @@ import pandas as pd
 
 from mero_trade.analytics.randomness import audit_crash_boom_spikes, run_randomness_audit
 from mero_trade.backtest.engine import evaluate_signal_series, simulate_execution_matched_backtest
-from mero_trade.config import ALL_INSTRUMENTS, RiskConfig, SYNTHETIC_INSTRUMENTS
+from mero_trade.config import ALL_INSTRUMENTS, DEFAULT_LIVE_PORTFOLIO, RiskConfig, SYNTHETIC_INSTRUMENTS
 from mero_trade.data.deriv_client import generate_structural_synthetic_data, validate_and_clean_candles
 from mero_trade.data.mt5_client import generate_higher_timeframe_data
+from mero_trade.data.news_client import MacroNewsEngine
 from mero_trade.execution.broker_base import PaperSignalBrokerAdapter
 from mero_trade.execution.mt5_adapter import MT5BrokerAdapter
 from mero_trade.execution.risk import AccountState, ExecutionMode, LiveSymbolSpec, RiskManager, TradeSignal
@@ -20,7 +21,7 @@ from mero_trade.ml.compat import PlattCalibrator
 from mero_trade.ml.live_scanner import LiveH1Scanner, LiveSignalCandidate
 from mero_trade.ml.pipeline import FEATURE_COLUMNS, build_feature_table, chronological_split, run_walk_forward_ml_suite
 from mero_trade.notifications.telegram_bot import TelegramSignalBot
-from mero_trade.notifications.telegram_setup import dispatch_candidate_to_bot
+from mero_trade.notifications.telegram_setup import dispatch_candidate_to_bot, format_scan_summary_html, split_html_chunks
 
 
 def test_data_validation_and_cleaning() -> None:
@@ -586,6 +587,211 @@ def test_approval_time_risk_revalidation_ttl_drift_and_persisted_risk_state() ->
         assert restarted_adapter.account_state.peak_equity == 10500.0
 
 
+def test_expanded_25_symbol_portfolio_counter_spike_and_synthetic_cap() -> None:
+    assert len(DEFAULT_LIVE_PORTFOLIO) == 25
+    assert all(sym in ALL_INSTRUMENTS for sym in DEFAULT_LIVE_PORTFOLIO)
+    for req in ("XAUUSD", "EURUSD", "US100", "R_75", "1HZ75V", "BOOM300N", "CRASH300N", "BOOM1000", "CRASH1000", "JD10", "JD100", "1HZ10V", "R_50", "1HZ100V"):
+        assert req in DEFAULT_LIVE_PORTFOLIO
+
+    for sym in ("JD75", "BOOM300N", "CRASH1000", "R_10", "1HZ50V"):
+        df_c, _ = generate_higher_timeframe_data(ALL_INSTRUMENTS[sym], timeframe="H1", n_candles=80, seed=9)
+        assert len(df_c) == 80
+
+    rm = RiskManager()
+    state = AccountState(starting_balance=10000.0, current_equity=10000.0, peak_equity=10000.0, daily_start_equity=10000.0)
+
+    # Counter-spike guard across all BOOM/CRASH series
+    for c_sym in ("CRASH300N", "CRASH500", "CRASH1000"):
+        blk = rm.evaluate_signal(TradeSignal(c_sym, 1, 2000.0, 1980.0, 2040.0, 0.60, "S1_H1"), state)
+        assert blk.approved is False and "Counter-spike" in blk.reason
+    for b_sym in ("BOOM300N", "BOOM500", "BOOM1000"):
+        blk = rm.evaluate_signal(TradeSignal(b_sym, -1, 5000.0, 5030.0, 4940.0, 0.60, "S1_H1"), state)
+        assert blk.approved is False and "Counter-spike" in blk.reason
+
+    assert rm.evaluate_signal(TradeSignal("CRASH1000", -1, 2000.0, 2020.0, 1960.0, 0.60, "S4_H1"), state).approved is True
+    assert rm.evaluate_signal(TradeSignal("BOOM300N", 1, 5000.0, 4970.0, 5060.0, 0.60, "S5_H1"), state).approved is True
+    assert rm.evaluate_signal(TradeSignal("JD75", 1, 4000.0, 3950.0, 4100.0, 0.60, "S1_H1"), state).approved is True
+
+    # Max synthetic open positions cap (3/3 blocks 4th synthetic while preserving financial slot)
+    state.open_positions["R_100"] = TradeSignal("R_100", 1, 400.0, 390.0, 420.0, 0.58, "S5_H1")
+    state.open_positions["JD50"] = TradeSignal("JD50", -1, 4000.0, 4050.0, 3900.0, 0.58, "S1_H1")
+    state.open_positions["BOOM1000"] = TradeSignal("BOOM1000", 1, 5000.0, 4970.0, 5060.0, 0.58, "S5_H1")
+
+    fourth_syn = rm.evaluate_signal(TradeSignal("R_75", 1, 43500.0, 43000.0, 44500.0, 0.60, "S5_H1"), state)
+    assert fourth_syn.approved is False and "Max synthetic positions reached" in fourth_syn.reason
+
+    eu_ok = rm.evaluate_signal(TradeSignal("EURUSD", 1, 1.0900, 1.0875, 1.0950, 0.60, "S1_H1"), state)
+    assert eu_ok.approved is True
+
+
+def test_economic_calendar_blackout_guard_financial_vs_synthetic() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir)
+        # Anchor H1 bar on 2026-11-25 13:00:00 UTC (epoch=1795611600, active financial session)
+        bar_end = 1795611600
+        n_bars = 260
+        epochs = [bar_end - (n_bars - 1 - i) * 3600 for i in range(n_bars)]
+        closes = np.linspace(1.0800, 1.1100, n_bars)
+        df_eu = pd.DataFrame(
+            {
+                "epoch": epochs,
+                "open": closes - 0.0002,
+                "high": closes + 0.0006,
+                "low": closes - 0.0006,
+                "close": closes,
+                "tick_volume": np.full(n_bars, 700),
+            }
+        )
+        df_eu.to_csv(tmp_path / "EURUSD_H1_candles.csv", index=False)
+
+        now_epoch = int(time.time())
+        with open(tmp_path / "economic_calendar.csv", "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["event_id", "epoch", "currency", "impact", "title", "forecast", "previous", "actual"])
+            w.writerow(["ev_nfp_1", now_epoch + 1200, "USD", "HIGH", "Non-Farm Payrolls", "180K", "165K", ""])
+
+        news_eng = MacroNewsEngine(bridge_dir=tmp_path, blackout_before_min=45, blackout_after_min=30, allow_network=False)
+        for fin_sym in ("EURUSD", "XAUUSD", "US100"):
+            assess = news_eng.evaluate_symbol_news(fin_sym, now_epoch=now_epoch)
+            assert assess.in_blackout is True
+            assert "Non-Farm Payrolls" in assess.blackout_reason
+
+        syn_assess = news_eng.evaluate_symbol_news("R_75", now_epoch=now_epoch)
+        assert syn_assess.in_blackout is False
+        assert syn_assess.calendar_source == "synthetic_exempt"
+
+        imminent = news_eng.get_imminent_high_impact_events(["EURUSD", "R_75"], within_minutes=25, now_epoch=now_epoch)
+        assert len(imminent) == 1 and imminent[0][1] == ["EURUSD"]
+
+        scanner = LiveH1Scanner(bridge_dir=tmp_path, news_engine=news_eng)
+        eu_cand = scanner.analyze_symbol("EURUSD", force_directional=False)
+        assert eu_cand.direction == 0
+        assert eu_cand.strategy_id == "NEWS_BLACKOUT_GUARD"
+
+        # RiskManager + dispatch_candidate_to_bot defense-in-depth check
+        state = AccountState(starting_balance=10000.0, current_equity=10000.0, peak_equity=10000.0, daily_start_equity=10000.0)
+        rm = RiskManager()
+        adapter = MT5BrokerAdapter(bridge_dir=tmp_path, account_state=state, allow_live_trading=False, risk_manager=rm)
+        bot = TelegramSignalBot(adapter=adapter, outbox_path=tmp_path / "telegram_outbox.json")
+        forced_eu = scanner.analyze_symbol("EURUSD", force_directional=True)
+        blk = dispatch_candidate_to_bot(forced_eu, scanner, rm, state, adapter, bot, ExecutionMode.SEMI_AUTO, "", "")
+        assert blk["adapter_status"] == "BLOCKED_BY_RISK"
+        assert "Macro news guard" in blk["reason"]
+
+
+def test_macro_news_headline_sentiment_veto_and_briefing() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir)
+        bar_end = 1795611600  # 13:00 UTC (within active session)
+        n_bars = 260
+        epochs = [bar_end - (n_bars - 1 - i) * 3600 for i in range(n_bars)]
+        closes = np.linspace(1.0750, 1.1150, n_bars)
+        df_eu = pd.DataFrame(
+            {
+                "epoch": epochs,
+                "open": closes - 0.0002,
+                "high": closes + 0.0006,
+                "low": closes - 0.0006,
+                "close": closes,
+                "tick_volume": np.full(n_bars, 800),
+            }
+        )
+        df_eu.to_csv(tmp_path / "EURUSD_H1_candles.csv", index=False)
+
+        now_epoch = int(time.time())
+        news_eng = MacroNewsEngine(bridge_dir=tmp_path, allow_network=False)
+        news_eng.inject_headlines(
+            [
+                news_eng.score_headline(
+                    "Hot CPI and hawkish Fed rate hike outlook trigger dollar rallies",
+                    source="FXStreet",
+                    published_epoch=now_epoch - 600,
+                ),
+                news_eng.score_headline(
+                    "Inflation surges as strong payrolls lift yields surge and USD gains",
+                    source="ForexLive",
+                    published_epoch=now_epoch - 300,
+                ),
+            ]
+        )
+
+        eu_assess = news_eng.evaluate_symbol_news("EURUSD", now_epoch=now_epoch)
+        xau_assess = news_eng.evaluate_symbol_news("XAUUSD", now_epoch=now_epoch)
+        jd_assess = news_eng.evaluate_symbol_news("JD50", now_epoch=now_epoch)
+        assert eu_assess.asset_sentiment <= -0.50 and eu_assess.sentiment_label == "BEARISH"
+        assert xau_assess.asset_sentiment <= -0.45 and xau_assess.sentiment_label == "BEARISH"
+        assert jd_assess.asset_sentiment == 0.0 and jd_assess.sentiment_label == "NEUTRAL"
+
+        # With neutral headlines first, strong EU uptrend produces BUY (+1); with hawkish USD headlines it vetoes
+        scanner = LiveH1Scanner(bridge_dir=tmp_path, news_engine=MacroNewsEngine(bridge_dir=tmp_path, allow_network=False))
+        clear_cand = scanner.analyze_symbol("EURUSD", force_directional=False)
+        assert clear_cand.direction == 1
+
+        scanner_veto = LiveH1Scanner(bridge_dir=tmp_path, news_engine=news_eng)
+        vetoed_cand = scanner_veto.analyze_symbol("EURUSD", force_directional=False)
+        assert vetoed_cand.direction == 0
+        assert vetoed_cand.strategy_id == "MACRO_NEWS_VETO"
+
+        briefing = news_eng.format_news_briefing_html(now_epoch=now_epoch)
+        assert "EURUSD" in briefing and "XAUUSD" in briefing and "Hot CPI" in briefing
+
+
+def test_scanner_warm_cache_speed_and_chunked_telegram_scan() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir)
+        spec = ALL_INSTRUMENTS["EURUSD"]
+        df_c, _ = generate_higher_timeframe_data(spec, timeframe="H1", n_candles=300, seed=19)
+        df_c[["epoch", "open", "high", "low", "close"]].to_csv(tmp_path / "EURUSD_H1_candles.csv", index=False)
+
+        scanner = LiveH1Scanner(bridge_dir=tmp_path)
+        t0 = time.perf_counter()
+        _ = scanner.analyze_symbol("EURUSD", force_directional=False)
+        cold_sec = time.perf_counter() - t0
+
+        t1 = time.perf_counter()
+        _ = scanner.analyze_symbol("EURUSD", force_directional=False)
+        warm_sec = time.perf_counter() - t1
+        assert warm_sec < 0.10, f"Expected fast warm cache < 0.10s, got {warm_sec:.4f}s (cold={cold_sec:.2f}s)"
+
+        _ = scanner.scan_new_closed_bars(("EURUSD",))
+        assert scanner.scan_new_closed_bars(("EURUSD",)) == []
+
+    # Verify 25-symbol grouped /scan summary and Telegram chunk splitting
+    fake_cands = [
+        LiveSignalCandidate(
+            symbol=sym,
+            timeframe="H1",
+            bar_epoch=1795611600,
+            direction=(1 if i % 3 == 0 else (-1 if i % 3 == 1 else 0)),
+            entry_price=100.0 + i,
+            stop_loss=98.0 + i,
+            take_profit=104.0 + i,
+            atr=1.5,
+            confidence=0.60,
+            ai_prob_up=0.58,
+            strategy_id="S1_Trend_Breakout_AI_H1" if i % 3 != 2 else "NEUTRAL_NO_EDGE",
+            regime_label="regime_0",
+            h4_trend=1,
+            h4_label="H4_BULL",
+            adx_14=24.0,
+            tp_hit_prob=0.43,
+            conviction_tier="A_PLUS" if i % 3 == 0 else "STANDARD",
+        )
+        for i, sym in enumerate(DEFAULT_LIVE_PORTFOLIO)
+    ]
+    summary_html = format_scan_summary_html(fake_cands)
+    assert "Macro Financial" in summary_html and "Jump Indices" in summary_html
+    for sym in DEFAULT_LIVE_PORTFOLIO:
+        assert f"/signal_{sym}" in summary_html
+
+    chunks = split_html_chunks(summary_html, max_len=900)
+    assert len(chunks) >= 2
+    assert all(len(c) <= 900 for c in chunks)
+    rejoined = "\n".join(chunks)
+    for sym in DEFAULT_LIVE_PORTFOLIO:
+        assert f"/signal_{sym}" in rejoined
+
+
 if __name__ == "__main__":
     test_data_validation_and_cleaning()
     test_randomness_audit_on_synthetic_martingale()
@@ -604,4 +810,8 @@ if __name__ == "__main__":
     test_closed_trade_feedback_loop_and_auto_cooldown()
     test_live_spread_guard_tick_sizing_correlation_heat_and_counter_spike()
     test_approval_time_risk_revalidation_ttl_drift_and_persisted_risk_state()
-    print("ALL 17 UNIT TEST SUITES PASSED.")
+    test_expanded_25_symbol_portfolio_counter_spike_and_synthetic_cap()
+    test_economic_calendar_blackout_guard_financial_vs_synthetic()
+    test_macro_news_headline_sentiment_veto_and_briefing()
+    test_scanner_warm_cache_speed_and_chunked_telegram_scan()
+    print("ALL 21 UNIT TEST SUITES PASSED.")

@@ -49,6 +49,8 @@ class TradeSignal:
     h4_trend: int = 0
     tp_hit_prob: float = 0.0
     expected_r: float = 0.0
+    news_context: str = ""
+    macro_sentiment: float = 0.0
 
 
 @dataclass
@@ -99,6 +101,7 @@ class RiskManager:
         mode: ExecutionMode = ExecutionMode.SIGNAL_ONLY,
         live_spec: Optional[LiveSymbolSpec] = None,
         cooldown_reason: Optional[str] = None,
+        news_block_reason: Optional[str] = None,
     ) -> OrderDecision:
         """Validate a trade signal against account/portfolio guardrails and compute position size."""
         if state.kill_switch_engaged:
@@ -109,6 +112,13 @@ class RiskManager:
                 mode,
                 signal,
                 f"REJECTED: Strategy cooldown active for {signal.symbol}/{signal.strategy_id} ({cooldown_reason}).",
+            )
+
+        if news_block_reason:
+            return self._reject(
+                mode,
+                signal,
+                f"REJECTED: Macro news guard ({news_block_reason}).",
             )
 
         # 1. Max drawdown circuit breaker check
@@ -141,9 +151,24 @@ class RiskManager:
         if signal.symbol in state.open_positions:
             return self._reject(mode, signal, f"REJECTED: Position already open for {signal.symbol}.")
 
+        # 4b. Reserve slots for macro financial markets by capping concurrent synthetic positions
+        sig_spec = ALL_INSTRUMENTS.get(signal.symbol)
+        if sig_spec is not None and sig_spec.category.startswith("synthetic_"):
+            open_syn = sum(
+                1
+                for sym in state.open_positions
+                if sym in ALL_INSTRUMENTS and ALL_INSTRUMENTS[sym].category.startswith("synthetic_")
+            )
+            if open_syn >= self.config.max_synthetic_open_positions:
+                return self._reject(
+                    mode,
+                    signal,
+                    f"REJECTED: Max synthetic positions reached ({open_syn}/{self.config.max_synthetic_open_positions}; reserving slots for financial markets).",
+                )
+
         # 5. Counter-spike gap protection for Jump-Drift synthetic indices
-        is_counter_spike = (signal.symbol == "CRASH500" and signal.direction == 1) or (
-            signal.symbol == "BOOM500" and signal.direction == -1
+        is_counter_spike = (signal.symbol.startswith("CRASH") and signal.direction == 1) or (
+            signal.symbol.startswith("BOOM") and signal.direction == -1
         )
         if not self.config.allow_counter_spike and is_counter_spike:
             return self._reject(

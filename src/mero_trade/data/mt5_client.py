@@ -138,15 +138,32 @@ def generate_higher_timeframe_data(
         dt_year = (tf_sec / steps_per_bar) / (365.0 * 86400.0)
 
         if spec.category == "synthetic_continuous":
-            vol_ann = 0.75 if "75" in spec.symbol else 1.00
+            vol_ann = 1.00
+            for pct_str, v in (("100", 1.00), ("75", 0.75), ("50", 0.50), ("25", 0.25), ("10", 0.10)):
+                if pct_str in spec.symbol:
+                    vol_ann = v
+                    break
             sigma_step = vol_ann * np.sqrt(dt_year)
-            start_p = 150_000.0 if spec.symbol == "R_75" else (5_000.0 if spec.symbol == "1HZ75V" else 1_800.0)
+            start_map = {
+                "R_10": 6_500.0,
+                "1HZ10V": 9_500.0,
+                "R_25": 2_200.0,
+                "1HZ25V": 18_000.0,
+                "R_50": 180.0,
+                "1HZ50V": 25_000.0,
+                "R_75": 150_000.0,
+                "1HZ75V": 5_000.0,
+                "R_100": 1_800.0,
+                "1HZ100V": 900.0,
+            }
+            start_p = start_map.get(spec.symbol, 2_000.0)
             log_rets = rng.normal(-0.5 * sigma_step**2, sigma_step, size=total_steps)
             sub_prices = start_p * np.exp(np.cumsum(log_rets))
         elif spec.category == "synthetic_jump_drift":
-            # In H1 (3600 ticks), ~7.2 spikes occur per bar on average; each sub-step represents 60 ticks
+            # In H1 (3600 ticks), ~3.6 (1000) / ~7.2 (500) / ~12 (300) spikes occur per bar
             ticks_per_step = tf_sec / steps_per_bar
-            lam = ticks_per_step / 500.0
+            cycle_ticks = 300.0 if "300" in spec.symbol else (1000.0 if "1000" in spec.symbol else 500.0)
+            lam = ticks_per_step / cycle_ticks
             is_crash = "CRASH" in spec.symbol
             n_spikes_step = rng.poisson(lam=lam, size=total_steps)
             jump_sizes = rng.gamma(shape=np.maximum(n_spikes_step, 1), scale=17.5) * (n_spikes_step > 0)
@@ -154,6 +171,20 @@ def generate_higher_timeframe_data(
             noise = rng.normal(0.0, 0.004 * np.sqrt(ticks_per_step), size=total_steps)
             deltas = drift_per_step + noise + (-jump_sizes if is_crash else jump_sizes)
             sub_prices = np.maximum(500.0, 4_500.0 + np.cumsum(deltas))
+        elif spec.category == "synthetic_jump":
+            vol_ann = 1.00
+            for pct_str, v in (("100", 1.00), ("75", 0.75), ("50", 0.50), ("25", 0.25), ("10", 0.10)):
+                if pct_str in spec.symbol:
+                    vol_ann = v
+                    break
+            sigma_step = vol_ann * np.sqrt(dt_year)
+            # ~3 symmetric jumps per hour -> Poisson rate per sub-step
+            lam_jump = 3.0 * (tf_sec / 3600.0) / steps_per_bar
+            n_jumps = rng.poisson(lam=lam_jump, size=total_steps)
+            jump_dir = rng.choice([-1.0, 1.0], size=total_steps)
+            jump_ret = n_jumps * jump_dir * sigma_step * 6.0
+            diff_ret = rng.normal(-0.5 * sigma_step**2, sigma_step, size=total_steps)
+            sub_prices = 4_000.0 * np.exp(np.cumsum(diff_ret + jump_ret))
         else:  # stpRNG
             ticks_per_step = tf_sec / steps_per_bar
             deltas = rng.normal(0.0, 0.1 * np.sqrt(ticks_per_step), size=total_steps)

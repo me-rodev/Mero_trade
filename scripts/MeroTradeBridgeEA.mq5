@@ -1,16 +1,16 @@
 //+------------------------------------------------------------------+
 //|                                            MeroTradeBridgeEA.mq5 |
-//|  Mero Trade v3.00 File Bridge, Active Trade Manager & Feedback   |
+//| Mero Trade v3.10 Bridge, Trade Mgmt, Economic Calendar & Feedback|
 //+------------------------------------------------------------------+
 #property copyright "Mero Trade Quantitative Platform"
-#property version   "3.00"
+#property version   "3.10"
 #property strict
 
 #include <Trade\Trade.mqh>
 
 input int    InpTimerSeconds     = 3;          // Poll, BE/Trail & account sync interval (seconds)
-input int    InpCandleRefreshSec = 60;         // Periodic H1 candle re-export interval (seconds)
-input int    InpExportBars       = 4000;       // Historical H1/H4 bars to export
+input int    InpCandleRefreshSec = 60;         // Bar-change H1/H4 check interval (seconds)
+input int    InpExportBars       = 2500;       // Historical H1/H4 bars to export
 input long   InpMagicNumber      = 20261123;   // Mero Trade Magic Number
 input bool   InpDemoOnly         = true;       // Block execution on Real accounts
 input bool   InpEnableBreakeven  = true;       // Move SL to Breakeven at +InpBreakevenR
@@ -21,39 +21,75 @@ input double InpTrailDistanceR   = 0.8;        // Trailing distance as multiple 
 input int    InpMaxHoldHours     = 24;         // Close stalled trades after N hours (0=disabled)
 
 CTrade ExtTrade;
-string ExtBridgeFolder      = "mero_trade";
-string ExtInboxDir          = "mero_trade\\inbox";
-string ExtAckDir            = "mero_trade\\ack";
-string ExtLegacyInbox       = "mero_trade\\orders_inbox.csv";
-string ExtLegacyAck         = "mero_trade\\orders_ack.csv";
-string ExtAccountStateFile  = "mero_trade\\account_state.csv";
-string ExtOpenPositionsFile = "mero_trade\\open_positions.csv";
-string ExtSymbolSpecsFile   = "mero_trade\\symbol_specs.csv";
-string ExtClosedTradesFile  = "mero_trade\\closed_trades.csv";
+string ExtBridgeFolder         = "mero_trade";
+string ExtInboxDir             = "mero_trade\\inbox";
+string ExtAckDir               = "mero_trade\\ack";
+string ExtLegacyInbox          = "mero_trade\\orders_inbox.csv";
+string ExtLegacyAck            = "mero_trade\\orders_ack.csv";
+string ExtAccountStateFile     = "mero_trade\\account_state.csv";
+string ExtOpenPositionsFile    = "mero_trade\\open_positions.csv";
+string ExtSymbolSpecsFile      = "mero_trade\\symbol_specs.csv";
+string ExtClosedTradesFile     = "mero_trade\\closed_trades.csv";
+string ExtEconomicCalendarFile = "mero_trade\\economic_calendar.csv";
 
 string SymbolsToExport[] = {
+   "XAUUSD",
+   "EURUSD",
+   "US100",
+   "Volatility 10 Index",
+   "Volatility 10 (1s) Index",
+   "Volatility 25 Index",
+   "Volatility 25 (1s) Index",
+   "Volatility 50 Index",
+   "Volatility 50 (1s) Index",
    "Volatility 75 Index",
    "Volatility 75 (1s) Index",
    "Volatility 100 Index",
-   "Crash 500 Index",
+   "Volatility 100 (1s) Index",
+   "Boom 300 Index",
+   "Crash 300 Index",
    "Boom 500 Index",
+   "Crash 500 Index",
+   "Boom 1000 Index",
+   "Crash 1000 Index",
    "Step Index",
-   "XAUUSD",
-   "EURUSD",
-   "US100"
+   "Jump 10 Index",
+   "Jump 25 Index",
+   "Jump 50 Index",
+   "Jump 75 Index",
+   "Jump 100 Index"
 };
 
 string CanonicalNames[] = {
+   "XAUUSD",
+   "EURUSD",
+   "US100",
+   "R_10",
+   "1HZ10V",
+   "R_25",
+   "1HZ25V",
+   "R_50",
+   "1HZ50V",
    "R_75",
    "1HZ75V",
    "R_100",
-   "CRASH500",
+   "1HZ100V",
+   "BOOM300N",
+   "CRASH300N",
    "BOOM500",
+   "CRASH500",
+   "BOOM1000",
+   "CRASH1000",
    "stpRNG",
-   "XAUUSD",
-   "EURUSD",
-   "US100"
+   "JD10",
+   "JD25",
+   "JD50",
+   "JD75",
+   "JD100"
 };
+
+datetime ExtLastH1BarTime[];
+datetime ExtLastH4BarTime[];
 
 string ExtProcessedIds[64];
 int    ExtProcessedIdx = 0;
@@ -92,11 +128,29 @@ string ResolveBrokerSymbol(string canonical)
    }
    if(canonical == "US100")
    {
-      string nasAliases[] = {"USTEC", "US Tech 100", "NAS100", "NDX"};
+      string nasAliases[] = {"US Tech 100", "USTEC", "NAS100", "NDX"};
       for(int j = 0; j < ArraySize(nasAliases); j++)
       {
          if(SymbolSelect(nasAliases[j], true))
             return nasAliases[j];
+      }
+   }
+   else if(canonical == "BOOM300N")
+   {
+      string b300Aliases[] = {"Boom 300 Index", "Boom 300", "BOOM300"};
+      for(int j = 0; j < ArraySize(b300Aliases); j++)
+      {
+         if(SymbolSelect(b300Aliases[j], true))
+            return b300Aliases[j];
+      }
+   }
+   else if(canonical == "CRASH300N")
+   {
+      string c300Aliases[] = {"Crash 300 Index", "Crash 300", "CRASH300"};
+      for(int j = 0; j < ArraySize(c300Aliases); j++)
+      {
+         if(SymbolSelect(c300Aliases[j], true))
+            return c300Aliases[j];
       }
    }
    if(SymbolSelect(canonical, true))
@@ -116,6 +170,10 @@ string ResolveCanonicalSymbol(string brokerSym)
    }
    if(brokerSym == "USTEC" || brokerSym == "US Tech 100" || brokerSym == "NAS100" || brokerSym == "NDX")
       return "US100";
+   if(brokerSym == "Boom 300" || brokerSym == "BOOM300")
+      return "BOOM300N";
+   if(brokerSym == "Crash 300" || brokerSym == "CRASH300")
+      return "CRASH300N";
    return brokerSym;
 }
 
@@ -202,6 +260,59 @@ void ExportSymbolSpecs()
       );
    }
    FileClose(hSpec);
+}
+
+//+------------------------------------------------------------------+
+//| Export upcoming High/Medium Economic Calendar events in UTC       |
+//+------------------------------------------------------------------+
+void ExportEconomicCalendar()
+{
+   int hCal = FileOpen(ExtEconomicCalendarFile, FILE_WRITE|FILE_CSV|FILE_ANSI|FILE_COMMON, ',');
+   if(hCal == INVALID_HANDLE)
+      return;
+
+   FileWrite(hCal, "event_id", "epoch", "currency", "impact", "title", "forecast", "previous", "actual");
+
+   datetime serverNow = TimeTradeServer();
+   if(serverNow <= 0)
+      serverNow = TimeCurrent();
+   datetime gmtNow = TimeGMT();
+   long offsetSec = (gmtNow > 0 && serverNow > 0) ? (long)(serverNow - gmtNow) : 0;
+
+   MqlCalendarValue values[];
+   int count = CalendarValueHistory(values, serverNow - 7200, serverNow + (72 * 3600));
+   for(int i = 0; i < count; i++)
+   {
+      MqlCalendarEvent ev;
+      if(!CalendarEventById(values[i].event_id, ev))
+         continue;
+      MqlCalendarCountry country;
+      if(!CalendarCountryById(ev.country_id, country))
+         continue;
+
+      string cur = country.currency;
+      if(cur != "USD" && cur != "EUR" && cur != "GBP" && cur != "JPY")
+         continue;
+
+      string impStr = "";
+      if(ev.importance == CALENDAR_IMPORTANCE_HIGH)
+         impStr = "HIGH";
+      else if(ev.importance == CALENDAR_IMPORTANCE_MODERATE)
+         impStr = "MEDIUM";
+      else
+         continue;
+
+      string title = ev.name;
+      StringReplace(title, ",", " ");
+      long utcEpoch = (long)values[i].time - offsetSec;
+
+      string fStr = (values[i].forecast_value != LONG_MIN) ? DoubleToString((double)values[i].forecast_value / 1000000.0, 2) : "";
+      string pStr = (values[i].prev_value != LONG_MIN) ? DoubleToString((double)values[i].prev_value / 1000000.0, 2) : "";
+      string aStr = (values[i].actual_value != LONG_MIN) ? DoubleToString((double)values[i].actual_value / 1000000.0, 2) : "";
+
+      FileWrite(hCal, (long)values[i].id, utcEpoch, cur, impStr, title, fStr, pStr, aStr);
+   }
+   FileClose(hCal);
 }
 
 //+------------------------------------------------------------------+
@@ -652,21 +763,30 @@ int OnInit()
    for(int i = 0; i < 64; i++)
       ExtProcessedIds[i] = "";
 
+   int symCount = ArraySize(SymbolsToExport);
+   ArrayResize(ExtLastH1BarTime, symCount);
+   ArrayResize(ExtLastH4BarTime, symCount);
+   ArrayInitialize(ExtLastH1BarTime, 0);
+   ArrayInitialize(ExtLastH4BarTime, 0);
+
    ExtTrade.SetExpertMagicNumber(InpMagicNumber);
-   for(int i = 0; i < ArraySize(SymbolsToExport); i++)
+   for(int i = 0; i < symCount; i++)
    {
       string brokerSym = ResolveBrokerSymbol(CanonicalNames[i]);
       if(brokerSym != "")
       {
          ExportHistory(brokerSym, CanonicalNames[i], PERIOD_H1, "H1");
          ExportHistory(brokerSym, CanonicalNames[i], PERIOD_H4, "H4");
+         ExtLastH1BarTime[i] = iTime(brokerSym, PERIOD_H1, 0);
+         ExtLastH4BarTime[i] = iTime(brokerSym, PERIOD_H4, 0);
       }
    }
    ExportSymbolSpecs();
    ExportAccountAndPositions();
    ExportClosedTrades();
+   ExportEconomicCalendar();
    EventSetTimer(InpTimerSeconds);
-   Print("MeroTradeBridgeEA v3.00 initialized. Active BE/Trailing/TimeStop, live specs, and closed-deal feedback active.");
+   Print("MeroTradeBridgeEA v3.10 initialized. 25 symbols, BE/Trailing/TimeStop, live specs, Calendar & feedback active.");
    return(INIT_SUCCEEDED);
 }
 
@@ -677,10 +797,13 @@ void OnDeinit(const int reason)
 
 void OnTimer()
 {
-   static datetime lastH1Export     = 0;
-   static datetime lastH4Export     = 0;
+   static datetime lastH1Check      = 0;
+   static datetime lastH1Heartbeat  = 0;
+   static datetime lastH4Check      = 0;
+   static datetime lastH4Heartbeat  = 0;
    static datetime lastSpecExport   = 0;
    static datetime lastClosedExport = 0;
+   static datetime lastCalExport    = 0;
 
    ProcessOrderInbox();
    ManageOpenPositions();
@@ -697,25 +820,48 @@ void OnTimer()
       ExportClosedTrades();
       lastClosedExport = now;
    }
-   if(lastH1Export == 0 || (now - lastH1Export) >= InpCandleRefreshSec)
+   if(lastCalExport == 0 || (now - lastCalExport) >= 900)
    {
-      for(int i = 0; i < ArraySize(SymbolsToExport); i++)
-      {
-         string brokerSym = ResolveBrokerSymbol(CanonicalNames[i]);
-         if(brokerSym != "")
-            ExportHistory(brokerSym, CanonicalNames[i], PERIOD_H1, "H1");
-      }
-      lastH1Export = now;
+      ExportEconomicCalendar();
+      lastCalExport = now;
    }
-   if(lastH4Export == 0 || (now - lastH4Export) >= 300)
+   if(lastH1Check == 0 || (now - lastH1Check) >= InpCandleRefreshSec)
    {
+      bool doHeartbeatH1 = (lastH1Heartbeat == 0 || (now - lastH1Heartbeat) >= 300);
       for(int i = 0; i < ArraySize(SymbolsToExport); i++)
       {
          string brokerSym = ResolveBrokerSymbol(CanonicalNames[i]);
-         if(brokerSym != "")
-            ExportHistory(brokerSym, CanonicalNames[i], PERIOD_H4, "H4");
+         if(brokerSym == "")
+            continue;
+         datetime curBarH1 = iTime(brokerSym, PERIOD_H1, 0);
+         if(doHeartbeatH1 || (curBarH1 > 0 && curBarH1 != ExtLastH1BarTime[i]))
+         {
+            ExportHistory(brokerSym, CanonicalNames[i], PERIOD_H1, "H1");
+            ExtLastH1BarTime[i] = curBarH1;
+         }
       }
-      lastH4Export = now;
+      if(doHeartbeatH1)
+         lastH1Heartbeat = now;
+      lastH1Check = now;
+   }
+   if(lastH4Check == 0 || (now - lastH4Check) >= InpCandleRefreshSec)
+   {
+      bool doHeartbeatH4 = (lastH4Heartbeat == 0 || (now - lastH4Heartbeat) >= 900);
+      for(int i = 0; i < ArraySize(SymbolsToExport); i++)
+      {
+         string brokerSym = ResolveBrokerSymbol(CanonicalNames[i]);
+         if(brokerSym == "")
+            continue;
+         datetime curBarH4 = iTime(brokerSym, PERIOD_H4, 0);
+         if(doHeartbeatH4 || (curBarH4 > 0 && curBarH4 != ExtLastH4BarTime[i]))
+         {
+            ExportHistory(brokerSym, CanonicalNames[i], PERIOD_H4, "H4");
+            ExtLastH4BarTime[i] = curBarH4;
+         }
+      }
+      if(doHeartbeatH4)
+         lastH4Heartbeat = now;
+      lastH4Check = now;
    }
 }
 //+------------------------------------------------------------------+

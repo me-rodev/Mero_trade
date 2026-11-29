@@ -13,9 +13,10 @@ from typing import Any, Dict, List, Optional
 
 from mero_trade.config import ALL_INSTRUMENTS, DEFAULT_LIVE_PORTFOLIO, ENV_FILE_PATH, load_dotenv_file
 from mero_trade.data.mt5_client import get_mt5_common_files_dir
+from mero_trade.data.news_client import MacroNewsEngine
 from mero_trade.execution.mt5_adapter import MT5BrokerAdapter
 from mero_trade.execution.risk import AccountState, ExecutionMode, RiskManager
-from mero_trade.ml.live_scanner import LiveH1Scanner, LiveSignalCandidate
+from mero_trade.ml.live_scanner import LiveH1Scanner, LiveSignalCandidate, symbol_price_decimals
 from mero_trade.notifications.telegram_bot import TelegramSignalBot
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -60,6 +61,40 @@ def _clear_inline_keyboard(token: str, chat_id: str, message_id: Optional[int]) 
             )
         except Exception:
             pass
+
+
+def split_html_chunks(text: str, max_len: int = 3800) -> List[str]:
+    """Split long HTML messages cleanly on newline boundaries below Telegram's 4096-char ceiling."""
+    if len(text) <= max_len:
+        return [text]
+    chunks: List[str] = []
+    cur_lines: List[str] = []
+    cur_len = 0
+    for line in text.splitlines():
+        add_len = len(line) + (1 if cur_lines else 0)
+        if cur_lines and (cur_len + add_len) > max_len:
+            chunks.append("\n".join(cur_lines))
+            cur_lines = []
+            cur_len = 0
+        if len(line) > max_len:
+            if cur_lines:
+                chunks.append("\n".join(cur_lines))
+                cur_lines = []
+                cur_len = 0
+            for start in range(0, len(line), max_len):
+                chunks.append(line[start : start + max_len])
+        else:
+            cur_lines.append(line)
+            cur_len += len(line) + (1 if len(cur_lines) > 1 else 0)
+    if cur_lines:
+        chunks.append("\n".join(cur_lines))
+    return chunks or [text[:max_len]]
+
+
+def _send_html_chunked(token: str, chat_id: str, text: str) -> None:
+    """Deliver multi-chunk HTML messages sequentially to Telegram."""
+    for part in split_html_chunks(text):
+        _tg_api_call(token, "sendMessage", {"chat_id": chat_id, "text": part, "parse_mode": "HTML"})
 
 
 def save_chat_id_to_env(chat_id: str) -> None:
@@ -116,7 +151,7 @@ MT5_RETCODE_HINTS: Dict[str, str] = {
 
 def format_mt5_ack_explanation(ack: Optional[str]) -> str:
     if not ack:
-        return "⏳ Pending EA timer poll (ensure MeroTradeBridgeEA v3.00 is attached to 1 open chart)."
+        return "⏳ Pending EA timer poll (ensure MeroTradeBridgeEA v3.10 is attached to 1 open chart)."
     for code, hint in MT5_RETCODE_HINTS.items():
         if code in ack:
             return f"<code>{ack}</code>\n{hint}"
@@ -152,21 +187,21 @@ def build_welcome_html(
     max_positions: int,
     sync_info: Optional[Dict[str, Any]] = None,
 ) -> str:
-    portfolio_str = ", ".join(f"<code>{s}</code>" for s in DEFAULT_LIVE_PORTFOLIO)
     equity_str = f"${sync_info['equity']:,.2f}" if sync_info and sync_info.get("synced") else "Syncing with MT5..."
     open_cnt = sync_info.get("open_positions_count", 0) if sync_info else 0
     return (
-        f"<b>🤖 Mero Trade v3.00 AI &amp; MT5 Control (@{bot_username})</b>\n"
+        f"<b>🤖 Mero Trade v3.10 AI &amp; MT5 Control (@{bot_username})</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"✅ <b>Deriv MT5 Bridge:</b> <code>MeroTradeBridgeEA v3.00</code> (BE/Trailing + Feedback)\n"
-        f"✅ <b>Engine:</b> <code>H4+H1 Confluence</code> | <code>Triple-Barrier Calibrated AI</code>\n"
+        f"✅ <b>Deriv MT5 Bridge:</b> <code>MeroTradeBridgeEA v3.10</code> (BE/Trailing + Feedback + Calendar)\n"
+        f"✅ <b>Engine:</b> <code>H4+H1 Confluence</code> | <code>Triple-Barrier AI</code> | <code>Macro News Guard</code>\n"
         f"✅ <b>Execution Mode:</b> <code>{mode.value}</code>\n"
-        f"✅ <b>Demo Equity:</b> <code>{equity_str}</code> | <b>Open Slots:</b> <code>{open_cnt}/{max_positions}</code>\n"
-        f"✅ <b>Portfolio:</b> {portfolio_str}\n"
-        f"✅ <b>Risk Guardrails:</b> <code>0.25%–0.50%</code>/trade | <code>2.5%</code> max heat | <code>3.0%</code> daily cap | <code>10.0%</code> DD\n"
+        f"✅ <b>Demo Equity:</b> <code>{equity_str}</code> | <b>Open Slots:</b> <code>{open_cnt}/{max_positions}</code> (max 3 syn)\n"
+        f"✅ <b>Portfolio ({len(DEFAULT_LIVE_PORTFOLIO)} pairs):</b> <code>3 Financial + 22 Deriv Synthetics</code>\n"
+        f"✅ <b>Risk Guardrails:</b> <code>0.25%–0.50%</code>/trade | <code>2.5%</code> heat | <code>3.0%</code> daily | <code>10.0%</code> DD\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"<b>Commands:</b>\n"
-        f"• /scan — Multi-timeframe H4+H1 AI &amp; strategy scan\n"
+        f"• /scan — Multi-timeframe H4+H1 scan across all {len(DEFAULT_LIVE_PORTFOLIO)} markets\n"
+        f"• /news — Upcoming USD/EUR economic calendar &amp; live macro sentiment\n"
         f"• /signal [SYMBOL] — Evaluate H4+H1 setup (e.g. <code>/signal XAUUSD</code>)\n"
         f"• /status — Live balance, portfolio heat, open trades &amp; cooldowns\n"
         f"• /performance — Closed-trade win rate, PnL &amp; strategy feedback\n"
@@ -178,26 +213,50 @@ def build_welcome_html(
 
 
 def format_scan_summary_html(candidates: List[LiveSignalCandidate]) -> str:
+    """Render grouped H4+H1 portfolio scan summary organized cleanly across 4 asset buckets."""
     lines = [
-        "<b>🔎 LIVE DERIV MT5 H4+H1 AI &amp; STRATEGY SCAN</b>",
+        f"<b>🔎 LIVE DERIV MT5 H4+H1 SCAN ({len(candidates)} MARKETS)</b>",
         "━━━━━━━━━━━━━━━━━━━━",
     ]
+    buckets: List[Tuple[str, List[LiveSignalCandidate]]] = [
+        ("🌍 Macro Financial (News-Guarded)", []),
+        ("⚡ Volatility Indices", []),
+        ("💥 Boom / Crash / Step", []),
+        ("🦘 Jump Indices", []),
+    ]
     for cand in candidates:
-        decimals = 5 if cand.symbol == "EURUSD" else (1 if cand.symbol == "stpRNG" else 2)
-        h4_icon = "H4↑" if cand.h4_trend == 1 else ("H4↓" if cand.h4_trend == -1 else "H4↔")
-        tier_tag = " [A+]" if cand.conviction_tier == "A_PLUS" else (" [STD]" if cand.conviction_tier == "STANDARD" else "")
-        if cand.direction == 1:
-            sig_badge = f"🟢 BUY{tier_tag}"
-        elif cand.direction == -1:
-            sig_badge = f"🔴 SELL{tier_tag}"
+        spec = ALL_INSTRUMENTS.get(cand.symbol)
+        cat = spec.category if spec else ""
+        if not cat.startswith("synthetic_"):
+            buckets[0][1].append(cand)
+        elif cat == "synthetic_continuous":
+            buckets[1][1].append(cand)
+        elif cat in ("synthetic_jump_drift", "synthetic_step"):
+            buckets[2][1].append(cand)
         else:
-            sig_badge = f"⚪ {cand.strategy_id}"
-        lines.append(
-            f"• <b>{cand.symbol}</b> {sig_badge} | <code>{h4_icon}</code> ADX <code>{cand.adx_14:.0f}</code> | "
-            f"Price <code>{cand.entry_price:.{decimals}f}</code> | TP Prob <b>{cand.tp_hit_prob:.1%}</b> — /signal_{cand.symbol}"
-        )
+            buckets[3][1].append(cand)
+
+    for header, group in buckets:
+        if not group:
+            continue
+        lines.append(f"\n<b>{header}:</b>")
+        for cand in group:
+            decimals = symbol_price_decimals(cand.symbol)
+            h4_icon = "H4↑" if cand.h4_trend == 1 else ("H4↓" if cand.h4_trend == -1 else "H4↔")
+            tier_tag = " [A+]" if cand.conviction_tier == "A_PLUS" else (" [STD]" if cand.conviction_tier == "STANDARD" else "")
+            if cand.direction == 1:
+                sig_badge = f"🟢 BUY{tier_tag}"
+            elif cand.direction == -1:
+                sig_badge = f"🔴 SELL{tier_tag}"
+            else:
+                sig_badge = f"⚪ {cand.strategy_id}"
+            lines.append(
+                f"• <b>{cand.symbol}</b> {sig_badge} | <code>{h4_icon}</code> ADX <code>{cand.adx_14:.0f}</code> | "
+                f"Px <code>{cand.entry_price:.{decimals}f}</code> | TP <b>{cand.tp_hit_prob:.0%}</b> — /signal_{cand.symbol}"
+            )
+
     lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append("<i>Tap any <code>/signal_SYMBOL</code> link to check H4+H1 confluence (neutral bars will not force trades).</i>")
+    lines.append("<i>Tap any <code>/signal_SYMBOL</code> link to inspect setup (neutral bars stay flat).</i>")
     return "\n".join(lines)
 
 
@@ -229,9 +288,9 @@ def format_status_html(
     perf = adapter.feedback_engine.get_performance_summary()
     cd_cnt = len(perf["active_cooldowns"])
 
-    sync_badge = "Live MT5 Synced" if sync_info.get("synced") else "Local State (waiting for EA v3.00 export)"
+    sync_badge = "Live MT5 Synced" if sync_info.get("synced") else "Local State (waiting for EA v3.10 export)"
     return (
-        f"<b>📈 MERO TRADE v3.00 ACCOUNT STATUS</b>\n"
+        f"<b>📈 MERO TRADE v3.10 ACCOUNT STATUS</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"<b>Sync Source:</b> <code>{sync_badge}</code>\n"
         f"<b>Execution Mode:</b> <code>{mode.value}</code>\n"
@@ -239,7 +298,7 @@ def format_status_html(
         f"<code>${state.current_equity:,.2f}</code>\n"
         f"<b>Free Margin:</b> <code>${sync_info.get('margin_free', state.current_equity):,.2f}</code>\n"
         f"<b>Portfolio Heat:</b> <code>${heat_used:.2f} / ${max_heat:.2f}</code>\n"
-        f"<b>Concurrent Positions:</b> <code>{open_cnt} / {max_pos}</code>\n"
+        f"<b>Concurrent Positions:</b> <code>{open_cnt} / {max_pos}</code> (max <code>{rm.config.max_synthetic_open_positions}</code> synthetic)\n"
         + "\n".join(pos_lines)
         + f"\n<b>Closed Deals:</b> <code>{perf['wins']}W/{perf['losses']}L (${perf['net_pnl']:+.2f})</code> | "
         f"<b>Cooldowns:</b> <code>{cd_cnt}</code>\n"
@@ -264,12 +323,21 @@ def dispatch_candidate_to_bot(
     sig = scanner.to_trade_signal(cand)
     live_spec = adapter.get_live_symbol_spec(cand.symbol)
     in_cd, cd_reason = adapter.feedback_engine.is_in_cooldown(cand.symbol, cand.strategy_id)
+
+    news_block_reason: Optional[str] = None
+    news_eng = getattr(scanner, "news_engine", None)
+    if rm.config.enable_news_filter and news_eng is not None:
+        assess = news_eng.evaluate_symbol_news(cand.symbol)
+        if assess.in_blackout:
+            news_block_reason = assess.blackout_reason
+
     decision = rm.evaluate_signal(
         sig,
         state,
         mode=mode,
         live_spec=live_spec,
         cooldown_reason=(cd_reason if in_cd else None),
+        news_block_reason=news_block_reason,
     )
 
     if not decision.approved:
@@ -339,7 +407,13 @@ def run_telegram_bot_service(
     rm = RiskManager()
     adapter = MT5BrokerAdapter(account_state=state, allow_live_trading=False, risk_manager=rm)
     bot = TelegramSignalBot(adapter=adapter, bot_token=token, chat_id=chat_id)
-    scanner = LiveH1Scanner(bridge_dir=adapter.bridge_dir, risk_config=rm.config)
+    news_engine = MacroNewsEngine(
+        bridge_dir=adapter.bridge_dir,
+        blackout_before_min=rm.config.news_blackout_minutes_before,
+        blackout_after_min=rm.config.news_blackout_minutes_after,
+        allow_network=True,
+    )
+    scanner = LiveH1Scanner(bridge_dir=adapter.bridge_dir, risk_config=rm.config, news_engine=news_engine)
     current_mode = ExecutionMode.SEMI_AUTO
 
     sync_info = adapter.sync_account_state()
@@ -364,11 +438,7 @@ def run_telegram_bot_service(
 
     if scan_once:
         candidates = [scanner.analyze_symbol(sym) for sym in DEFAULT_LIVE_PORTFOLIO]
-        _tg_api_call(
-            token,
-            "sendMessage",
-            {"chat_id": chat_id, "text": format_scan_summary_html(candidates), "parse_mode": "HTML"},
-        )
+        _send_html_chunked(token, chat_id, format_scan_summary_html(candidates))
         logger.info("Completed one-shot H1 scan and delivered summary to chat_id=%s.", chat_id)
         return
 
@@ -394,6 +464,7 @@ def run_telegram_bot_service(
     end_time = float("inf") if daemon else (time.time() + listen_seconds)
     last_scan_ts = 0.0
     last_digest_date = time.strftime("%Y-%m-%d", time.gmtime())
+    alerted_event_ids: set = set()
 
     while time.time() < end_time:
         now = time.time()
@@ -413,7 +484,28 @@ def run_telegram_bot_service(
         if (now - last_scan_ts) >= scan_interval_sec:
             try:
                 adapter.sync_account_state()
-                new_cands = scanner.scan_new_closed_bars(DEFAULT_LIVE_PORTFOLIO)
+                for ev, affected_syms in news_engine.get_imminent_high_impact_events(
+                    list(state.open_positions.keys()), within_minutes=15
+                ):
+                    if ev.event_id not in alerted_event_ids:
+                        alerted_event_ids.add(ev.event_id)
+                        mins_left = max(1, round((ev.epoch - now) / 60.0))
+                        _tg_api_call(
+                            token,
+                            "sendMessage",
+                            {
+                                "chat_id": chat_id,
+                                "text": (
+                                    f"⏰ <b>HIGH-IMPACT NEWS WARNING ({ev.currency} in {mins_left}m)</b>\n"
+                                    f"<b>Event:</b> {ev.title}\n"
+                                    f"<b>Open Exposure:</b> <code>{', '.join(affected_syms)}</code>\n"
+                                    "<i>Consider tightening SL or monitoring spread volatility.</i>"
+                                ),
+                                "parse_mode": "HTML",
+                            },
+                        )
+
+                new_cands = scanner.scan_new_closed_bars(DEFAULT_LIVE_PORTFOLIO, max_cold_trains_per_cycle=4)
                 for cand in new_cands:
                     logger.info(
                         "New closed H1 signal: %s dir=%+d conf=%.2f%% (%s)",
@@ -535,12 +627,20 @@ def run_telegram_bot_service(
                             },
                         )
                     elif text.startswith("/scan"):
+                        if len(scanner._model_cache) < len(DEFAULT_LIVE_PORTFOLIO):
+                            _tg_api_call(
+                                token,
+                                "sendMessage",
+                                {
+                                    "chat_id": chat_id,
+                                    "text": f"⏳ Scanning &amp; warming models across all {len(DEFAULT_LIVE_PORTFOLIO)} markets...",
+                                    "parse_mode": "HTML",
+                                },
+                            )
                         cands = [scanner.analyze_symbol(sym) for sym in DEFAULT_LIVE_PORTFOLIO]
-                        _tg_api_call(
-                            token,
-                            "sendMessage",
-                            {"chat_id": chat_id, "text": format_scan_summary_html(cands), "parse_mode": "HTML"},
-                        )
+                        _send_html_chunked(token, chat_id, format_scan_summary_html(cands))
+                    elif text.startswith("/news"):
+                        _send_html_chunked(token, chat_id, news_engine.format_news_briefing_html())
                     elif text.startswith("/signal"):
                         adapter.sync_account_state()
                         parts = text.replace("/signal_", "/signal ").split()
@@ -553,6 +653,7 @@ def run_telegram_bot_service(
                                     break
                         cand = scanner.analyze_symbol(req_sym, force_directional=False)
                         if cand.direction == 0:
+                            news_line = f"<b>Macro / News:</b> <code>{cand.news_context}</code>\n" if cand.news_context else ""
                             _tg_api_call(
                                 token,
                                 "sendMessage",
@@ -564,6 +665,7 @@ def run_telegram_bot_service(
                                         f"<b>H4 Bias:</b> <code>{cand.h4_label}</code> | <b>ADX:</b> <code>{cand.adx_14:.1f}</code>\n"
                                         f"<b>TP-Hit Prob:</b> <code>{cand.tp_hit_prob:.1%}</code> | "
                                         f"<b>Exp R:</b> <code>{cand.expected_r:+.2f}R</code>\n"
+                                        f"{news_line}"
                                         "<i>Waiting for clean H4+H1 confluence rather than forcing a trade.</i>"
                                     ),
                                     "parse_mode": "HTML",

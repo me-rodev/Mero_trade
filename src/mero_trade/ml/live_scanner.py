@@ -1,8 +1,9 @@
-"""Automated Multi-Timeframe (H4+H1) Walk-Forward Triple-Barrier AI & Strategy Scanner."""
+"""Automated Multi-Timeframe (H4+H1) Walk-Forward Triple-Barrier AI, Fast Cache & Macro News Scanner."""
 
-from dataclasses import dataclass, field
-import time
+from dataclasses import dataclass, field, replace
+import os
 from pathlib import Path
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -19,6 +20,7 @@ from mero_trade.config import (
 )
 from mero_trade.data.deriv_client import validate_and_clean_candles
 from mero_trade.data.mt5_client import generate_higher_timeframe_data, get_mt5_common_files_dir
+from mero_trade.data.news_client import MacroNewsEngine, _format_minutes_eta
 from mero_trade.execution.risk import TradeSignal
 from mero_trade.ml.compat import (
     DummyClassifier,
@@ -43,19 +45,55 @@ from mero_trade.ml.pipeline import (
 compute_causal_features_live = compute_feature_frame
 
 PREFERRED_STRATEGY_BY_SYMBOL: Dict[str, Tuple[str, str]] = {
+    # Macro financial markets
     "EURUSD": ("S1_Trend_Breakout", "S2_Trend_Pullback"),
     "XAUUSD": ("S1_Trend_Breakout", "S2_Trend_Pullback"),
     "US100": ("S1_Trend_Breakout", "S2_Trend_Pullback"),
-    "BOOM500": ("S5_Streak_Spike_Catcher", "S2_Trend_Pullback"),
+    # Volatility indices (2s and 1s ticks)
+    "R_10": ("S5_Streak_Spike_Catcher", "S4_Mean_Reversion_BB_RSI"),
+    "1HZ10V": ("S5_Streak_Spike_Catcher", "S4_Mean_Reversion_BB_RSI"),
+    "R_25": ("S5_Streak_Spike_Catcher", "S4_Mean_Reversion_BB_RSI"),
+    "1HZ25V": ("S5_Streak_Spike_Catcher", "S4_Mean_Reversion_BB_RSI"),
+    "R_50": ("S5_Streak_Spike_Catcher", "S4_Mean_Reversion_BB_RSI"),
+    "1HZ50V": ("S5_Streak_Spike_Catcher", "S4_Mean_Reversion_BB_RSI"),
+    "R_75": ("S5_Streak_Spike_Catcher", "S4_Mean_Reversion_BB_RSI"),
+    "1HZ75V": ("S5_Streak_Spike_Catcher", "S4_Mean_Reversion_BB_RSI"),
     "R_100": ("S5_Streak_Spike_Catcher", "S4_Mean_Reversion_BB_RSI"),
+    "1HZ100V": ("S5_Streak_Spike_Catcher", "S4_Mean_Reversion_BB_RSI"),
+    # Boom & Crash series
+    "BOOM300N": ("S5_Streak_Spike_Catcher", "S2_Trend_Pullback"),
+    "BOOM500": ("S5_Streak_Spike_Catcher", "S2_Trend_Pullback"),
+    "BOOM1000": ("S5_Streak_Spike_Catcher", "S2_Trend_Pullback"),
+    "CRASH300N": ("S4_Mean_Reversion_BB_RSI", "S1_Trend_Breakout"),
     "CRASH500": ("S4_Mean_Reversion_BB_RSI", "S1_Trend_Breakout"),
+    "CRASH1000": ("S4_Mean_Reversion_BB_RSI", "S1_Trend_Breakout"),
+    # Step index
     "stpRNG": ("S4_Mean_Reversion_BB_RSI", "S5_Streak_Spike_Catcher"),
+    # Jump indices
+    "JD10": ("S1_Trend_Breakout", "S2_Trend_Pullback"),
+    "JD25": ("S1_Trend_Breakout", "S2_Trend_Pullback"),
+    "JD50": ("S1_Trend_Breakout", "S2_Trend_Pullback"),
+    "JD75": ("S1_Trend_Breakout", "S2_Trend_Pullback"),
+    "JD100": ("S1_Trend_Breakout", "S2_Trend_Pullback"),
 }
+
+
+def symbol_price_decimals(symbol: str) -> int:
+    """Return appropriate display/rounding decimal places per Deriv instrument."""
+    if symbol == "EURUSD":
+        return 5
+    if symbol == "R_50":
+        return 4
+    if symbol in ("R_10", "R_25") or symbol.startswith("BOOM") or symbol.startswith("CRASH"):
+        return 3
+    if symbol == "stpRNG":
+        return 1
+    return 2
 
 
 @dataclass
 class LiveSignalCandidate:
-    """Output of scanning a single symbol across H4 context and the latest closed H1 bar."""
+    """Output of scanning a single symbol across H4 context, closed H1 bar, and macro news."""
 
     symbol: str
     timeframe: str
@@ -79,6 +117,8 @@ class LiveSignalCandidate:
     expected_r: float = 0.0
     ai_gate_passed: bool = False
     conviction_tier: str = "NONE"
+    news_context: str = ""
+    macro_sentiment: float = 0.0
 
 
 def _evaluate_rule_votes(row: pd.Series) -> Dict[str, int]:
@@ -166,7 +206,7 @@ def _predict_calibrated_ensemble(head: Dict[str, Any], X: np.ndarray) -> float:
 
 
 class LiveH1Scanner:
-    """Multi-timeframe (H4+H1) walk-forward Triple-Barrier AI and rule scanner."""
+    """Multi-timeframe (H4+H1) walk-forward Triple-Barrier AI, rule, and macro-news scanner."""
 
     def __init__(
         self,
@@ -174,12 +214,20 @@ class LiveH1Scanner:
         horizon_bars: int = 4,
         retrain_every_bars: int = 24,
         risk_config: Optional[RiskConfig] = None,
+        news_engine: Optional[MacroNewsEngine] = None,
     ) -> None:
         self.bridge_dir = bridge_dir
         self.horizon_bars = horizon_bars
         self.retrain_every_bars = retrain_every_bars
         self.risk_config = risk_config or RiskConfig()
+        self.news_engine = news_engine or MacroNewsEngine(
+            bridge_dir=self.bridge_dir,
+            blackout_before_min=self.risk_config.news_blackout_minutes_before,
+            blackout_after_min=self.risk_config.news_blackout_minutes_after,
+            allow_network=False,
+        )
         self._model_cache: Dict[str, Dict[str, Any]] = {}
+        self._analysis_cache: Dict[Tuple[str, bool, bool], Dict[str, Any]] = {}
         self.last_emitted_bar_epoch: Dict[str, int] = {}
 
     def _candidate_dirs(self) -> List[Tuple[Path, str]]:
@@ -193,12 +241,52 @@ class LiveH1Scanner:
         dirs.append((RAW_DATA_DIR, "cached_h1_candles"))
         return dirs
 
-    def _load_symbol_candles(self, symbol: str) -> Tuple[pd.DataFrame, str]:
+    def _find_live_csv_with_sig(self, symbol: str, timeframe: str = "H1") -> Tuple[Optional[Path], Optional[Tuple[str, int, int]]]:
+        """Locate the first readable candle CSV and return its stat signature for warm caching."""
+        for d, _ in self._candidate_dirs():
+            p = d / f"{symbol}_{timeframe}_candles.csv"
+            try:
+                if p.exists():
+                    st = p.stat()
+                    if st.st_size >= 256:
+                        return p, (str(p), int(st.st_mtime_ns), int(st.st_size))
+            except OSError:
+                continue
+        return None, None
+
+    def _peek_latest_closed_epoch(self, symbol: str) -> Optional[int]:
+        """Fast tail-byte peek at the latest closed H1 bar epoch without parsing thousands of CSV rows."""
+        p, _ = self._find_live_csv_with_sig(symbol, "H1")
+        if p is None:
+            return None
+        try:
+            size = p.stat().st_size
+            read_len = min(size, 512)
+            with open(p, "rb") as f:
+                if size > read_len:
+                    f.seek(-read_len, os.SEEK_END)
+                tail = f.read().decode("utf-8", errors="ignore")
+            data_lines = [
+                ln.strip()
+                for ln in tail.splitlines()
+                if ln.strip() and not ln.lower().startswith("epoch") and "," in ln
+            ]
+            if not data_lines:
+                return None
+            last_ep = int(float(data_lines[-1].split(",", 1)[0]))
+            if (time.time() - last_ep) < 3600.0 and len(data_lines) >= 2:
+                return int(float(data_lines[-2].split(",", 1)[0]))
+            return last_ep
+        except (OSError, ValueError):
+            return None
+
+    def _load_symbol_candles(self, symbol: str) -> Tuple[pd.DataFrame, str, Optional[Tuple[str, int, int]], Optional[Path]]:
         spec = ALL_INSTRUMENTS[symbol]
         for d, default_src in self._candidate_dirs():
             try:
                 p = d / f"{symbol}_H1_candles.csv"
                 if p.exists():
+                    st = p.stat()
                     df = pd.read_csv(p)
                     if {"epoch", "open", "high", "low", "close"}.issubset(df.columns) and len(df) >= 80:
                         src = str(df["source"].iloc[0]) if "source" in df.columns else default_src
@@ -207,29 +295,30 @@ class LiveH1Scanner:
                         df["timestamp"] = pd.to_datetime(df["epoch"], unit="s", utc=True)
                         cleaned, _ = validate_and_clean_candles(df)
                         if len(cleaned) >= 80:
-                            return cleaned, src
+                            sig = (str(p), int(st.st_mtime_ns), int(st.st_size))
+                            return cleaned, src, sig, d
             except (PermissionError, OSError, ValueError):
                 continue
 
         df_gen, _ = generate_higher_timeframe_data(spec, timeframe="H1", n_candles=800, seed=42)
         cleaned, _ = validate_and_clean_candles(df_gen)
-        return cleaned, str(cleaned["source"].iloc[0])
+        return cleaned, str(cleaned["source"].iloc[0]), None, None
 
-    def _load_h4_candles(self, symbol: str, df_h1: pd.DataFrame) -> pd.DataFrame:
-        """Load MT5-exported H4 candles if present, else resample cleanly from H1 candles."""
-        for d, _ in self._candidate_dirs():
+    def _load_h4_candles(self, symbol: str, df_h1: pd.DataFrame, source_dir: Optional[Path] = None) -> pd.DataFrame:
+        """Load MT5-exported H4 candles from the same source directory if aligned, else resample from H1."""
+        if source_dir is not None:
             try:
-                p = d / f"{symbol}_H4_candles.csv"
+                p = source_dir / f"{symbol}_H4_candles.csv"
                 if p.exists():
                     df = pd.read_csv(p)
                     if {"epoch", "open", "high", "low", "close"}.issubset(df.columns) and len(df) >= 60:
                         df["symbol"] = symbol
                         df["timestamp"] = pd.to_datetime(df["epoch"], unit="s", utc=True)
                         cleaned, _ = validate_and_clean_candles(df)
-                        if len(cleaned) >= 60:
+                        if len(cleaned) >= 60 and abs(int(cleaned["epoch"].iloc[-1]) - int(df_h1["epoch"].iloc[-1])) <= 86400:
                             return cleaned
             except (PermissionError, OSError, ValueError):
-                continue
+                pass
 
         df_tmp = df_h1.copy().sort_values("epoch")
         df_tmp["h4_epoch"] = (df_tmp["epoch"].astype(int) // 14400) * 14400
@@ -244,7 +333,8 @@ class LiveH1Scanner:
         """Compute non-repainting higher-timeframe (H4) directional bias on the latest closed H4 bar."""
         if len(df_h4) < 55:
             return 0, "H4_RANGE"
-        feat_h4 = compute_feature_frame(df_h4)
+        df_tail = df_h4.iloc[-240:].copy() if len(df_h4) > 240 else df_h4
+        feat_h4 = compute_feature_frame(df_tail)
         last_epoch = int(feat_h4["epoch"].iloc[-1])
         is_forming = (time.time() - last_epoch) < 14400.0
         idx = len(feat_h4) - 2 if (is_forming and len(feat_h4) >= 56) else (len(feat_h4) - 1)
@@ -262,18 +352,26 @@ class LiveH1Scanner:
         return 0, "H4_RANGE"
 
     def _get_or_train_bundle(self, symbol: str, hist_df: pd.DataFrame, spec: InstrumentSpec) -> Dict[str, Any]:
-        """Train and cache leak-free triple-barrier Long & Short ensembles with embargoed split."""
+        """Train and cache leak-free triple-barrier Long & Short ensembles with staggered retrain intervals."""
+        work_df = hist_df.iloc[-1800:].copy() if len(hist_df) > 1800 else hist_df
+        latest_hist_epoch = int(work_df["epoch"].iloc[-1])
+        raw_rows = len(work_df)
+        staggered_interval = self.retrain_every_bars + (sum(ord(c) for c in symbol) % 8)
+
+        cached = self._model_cache.get(symbol)
+        if cached is not None:
+            bars_elapsed_time = abs(latest_hist_epoch - int(cached.get("trained_epoch", 0))) // 3600
+            rows_delta = abs(raw_rows - int(cached.get("raw_rows", 0)))
+            if bars_elapsed_time < staggered_interval and rows_delta < staggered_interval:
+                return cached
+
         feat_df, _ = build_feature_table(
-            hist_df,
+            work_df,
             horizon_bars=self.horizon_bars,
             spread_points=spec.typical_spread_points,
             max_barrier_bars=12,
         )
         n_rows = len(feat_df)
-
-        cached = self._model_cache.get(symbol)
-        if cached is not None and (n_rows - cached["n_rows"]) < self.retrain_every_bars:
-            return cached
 
         train_df, val_df, _ = chronological_split(feat_df, train_frac=0.75, val_frac=0.25, embargo_bars=12)
         if len(val_df) < 15 or len(train_df) < 40:
@@ -358,9 +456,49 @@ class LiveH1Scanner:
             "val_auc_short": short_head["val_auc"],
             "ai_gate_passed": bool(best_auc >= 0.54),
             "n_rows": n_rows,
+            "raw_rows": raw_rows,
+            "trained_epoch": latest_hist_epoch,
         }
         self._model_cache[symbol] = bundle
         return bundle
+
+    def _apply_news_overlay(self, base_cand: LiveSignalCandidate, force_directional: bool) -> LiveSignalCandidate:
+        """Apply live economic calendar blackout and RSS headline sentiment veto dynamically on financial markets."""
+        cand = replace(base_cand, rule_votes=dict(base_cand.rule_votes))
+        spec = ALL_INSTRUMENTS[cand.symbol]
+        if spec.category.startswith("synthetic_"):
+            cand.news_context = ""
+            cand.macro_sentiment = 0.0
+            return cand
+
+        assessment = self.news_engine.evaluate_symbol_news(cand.symbol)
+        parts = [f"Sent: {assessment.sentiment_label} ({assessment.asset_sentiment:+.2f})"]
+        if assessment.next_event is not None and assessment.minutes_to_next_event is not None:
+            parts.append(
+                f"Next: {assessment.next_event.currency} {assessment.next_event.impact} in "
+                f"{_format_minutes_eta(assessment.minutes_to_next_event)}"
+            )
+        else:
+            parts.append("No imminent HIGH release")
+
+        cand.macro_sentiment = assessment.asset_sentiment
+        cand.news_context = " | ".join(parts)
+
+        if self.risk_config.enable_news_filter and assessment.in_blackout and not force_directional:
+            cand.direction = 0
+            cand.strategy_id = "NEWS_BLACKOUT_GUARD"
+            cand.conviction_tier = "NONE"
+            cand.notes = f"{cand.notes} | {assessment.blackout_reason}"
+        elif cand.direction != 0 and self.risk_config.enable_news_sentiment_veto and not force_directional:
+            if (assessment.asset_sentiment * cand.direction) <= -self.risk_config.news_sentiment_veto_threshold:
+                cand.direction = 0
+                cand.strategy_id = "MACRO_NEWS_VETO"
+                cand.conviction_tier = "NONE"
+                top_hl = f" ({assessment.top_headlines[0]})" if assessment.top_headlines else ""
+                cand.notes = (
+                    f"{cand.notes} | Macro veto: {assessment.sentiment_label} ({assessment.asset_sentiment:+.2f}){top_hl}"
+                )
+        return cand
 
     def analyze_symbol(
         self,
@@ -368,24 +506,35 @@ class LiveH1Scanner:
         force_directional: bool = False,
         enable_session_filter: Optional[bool] = None,
     ) -> LiveSignalCandidate:
-        """Analyze closed H4+H1 bars for symbol using calibrated triple-barrier ensembles and rule filters."""
+        """Analyze closed H4+H1 bars for symbol using calibrated triple-barrier ensembles, rules, and news."""
+        use_session = self.risk_config.enable_session_filter if enable_session_filter is None else enable_session_filter
+        cache_key = (symbol, bool(force_directional), bool(use_session))
+
+        _, live_sig = self._find_live_csv_with_sig(symbol, "H1")
+        cached_entry = self._analysis_cache.get(cache_key)
+        if live_sig is not None and cached_entry is not None and cached_entry.get("sig") == live_sig:
+            return self._apply_news_overlay(cached_entry["candidate"], force_directional=force_directional)
+
         spec = ALL_INSTRUMENTS[symbol]
-        df_raw, data_source = self._load_symbol_candles(symbol)
-        df_h4 = self._load_h4_candles(symbol, df_raw)
+        df_raw, data_source, disk_sig, source_dir = self._load_symbol_candles(symbol)
+        df_h4 = self._load_h4_candles(symbol, df_raw, source_dir=source_dir)
         h4_trend, h4_label = self._compute_h4_context(df_h4)
 
-        df_feat = compute_feature_frame(df_raw)
+        tail_for_feat = df_raw.iloc[-300:].copy() if len(df_raw) > 300 else df_raw
+        df_feat = compute_feature_frame(tail_for_feat)
         last_epoch = int(df_feat["epoch"].iloc[-1])
         is_forming = (time.time() - last_epoch) < 3600.0
-        closed_pos = len(df_feat) - 2 if (is_forming and len(df_feat) >= 60) else (len(df_feat) - 1)
-        bar_epoch = int(df_feat["epoch"].iloc[closed_pos])
+        offset_from_end = 2 if (is_forming and len(df_feat) >= 60) else 1
+        closed_feat_pos = len(df_feat) - offset_from_end
+        closed_raw_pos = len(df_raw) - offset_from_end
+        bar_epoch = int(df_feat["epoch"].iloc[closed_feat_pos])
         live_entry = float(df_feat["close"].iloc[-1])
 
-        hist_df = df_raw.iloc[:closed_pos].copy()
+        hist_df = df_raw.iloc[:closed_raw_pos].copy()
         bundle = self._get_or_train_bundle(symbol, hist_df, spec)
 
-        row_closed = df_feat.iloc[closed_pos]
-        x_raw = df_feat.iloc[[closed_pos]][FEATURE_COLUMNS].to_numpy(dtype=float)
+        row_closed = df_feat.iloc[closed_feat_pos]
+        x_raw = df_feat.iloc[[closed_feat_pos]][FEATURE_COLUMNS].to_numpy(dtype=float)
         x_s = bundle["scaler"].transform(bundle["imputer"].transform(x_raw))
         reg_raw = int(bundle["km"].predict(x_s[:, bundle["vol_indices"]])[0])
         reg_id = int(bundle["rank_map"].get(reg_raw, reg_raw))
@@ -426,7 +575,6 @@ class LiveH1Scanner:
             f"TB_AUC={bundle['val_auc']:.3f} ({'PASS' if ai_gate_passed else 'GATED'})"
         )
 
-        use_session = self.risk_config.enable_session_filter if enable_session_filter is None else enable_session_filter
         bar_hour_utc = (bar_epoch // 3600) % 24
         lo_hr, hi_hr = FINANCIAL_SESSION_HOURS_UTC
         in_session = spec.category.startswith("synthetic_") or (lo_hr <= bar_hour_utc <= hi_hr)
@@ -505,7 +653,7 @@ class LiveH1Scanner:
 
         sl_dist = max(atr_val * 1.5, spec.typical_spread_points * 5.0)
         tp_dist = sl_dist * 2.0
-        decimals = 5 if symbol == "EURUSD" else (1 if symbol == "stpRNG" else 2)
+        decimals = symbol_price_decimals(symbol)
 
         if direction >= 0:
             sl_price = round(live_entry - sl_dist, decimals)
@@ -514,7 +662,7 @@ class LiveH1Scanner:
             sl_price = round(live_entry + sl_dist, decimals)
             tp_price = round(live_entry - tp_dist, decimals)
 
-        return LiveSignalCandidate(
+        base_cand = LiveSignalCandidate(
             symbol=symbol,
             timeframe="H1",
             bar_epoch=bar_epoch,
@@ -538,18 +686,36 @@ class LiveH1Scanner:
             ai_gate_passed=ai_gate_passed,
             conviction_tier=conviction_tier,
         )
+        if disk_sig is not None:
+            self._analysis_cache[cache_key] = {"sig": disk_sig, "candidate": base_cand}
+        return self._apply_news_overlay(base_cand, force_directional=force_directional)
 
     def scan_new_closed_bars(
         self,
         symbols: Sequence[str] = DEFAULT_LIVE_PORTFOLIO,
         require_live_data: bool = True,
+        max_cold_trains_per_cycle: Optional[int] = None,
     ) -> List[LiveSignalCandidate]:
-        """Scan all portfolio symbols and return newly closed directional candidates (deduplicated per bar)."""
+        """Scan portfolio symbols for newly closed directional candidates with fast tail-peek skipping."""
         emitted: List[LiveSignalCandidate] = []
+        cold_trained = 0
         for sym in symbols:
+            prev_epoch = self.last_emitted_bar_epoch.get(sym, 0)
+            if prev_epoch > 0:
+                peek_ep = self._peek_latest_closed_epoch(sym)
+                if peek_ep is not None and peek_ep <= prev_epoch:
+                    continue
+
+            is_cold = sym not in self._model_cache
+            if max_cold_trains_per_cycle is not None and is_cold and cold_trained >= max_cold_trains_per_cycle:
+                continue
+
             cand = self.analyze_symbol(sym, force_directional=False)
+            if is_cold and sym in self._model_cache:
+                cold_trained += 1
             if require_live_data and cand.data_source != "deriv_mt5_ea_bridge_live":
                 continue
+
             prev_epoch = self.last_emitted_bar_epoch.get(sym, 0)
             if cand.bar_epoch > prev_epoch:
                 self.last_emitted_bar_epoch[sym] = cand.bar_epoch
@@ -576,4 +742,6 @@ class LiveH1Scanner:
             h4_trend=candidate.h4_trend,
             tp_hit_prob=candidate.tp_hit_prob,
             expected_r=candidate.expected_r,
+            news_context=candidate.news_context,
+            macro_sentiment=candidate.macro_sentiment,
         )

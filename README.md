@@ -1,25 +1,26 @@
 # Mero Trade
 
-Quantitative market research, walk-forward AI signal engine, interactive Telegram bot, and risk-managed Deriv MT5 execution platform for:
-- **Deriv Synthetic Indices (`H1` / `H4` / `M1`)**: `R_75`, `1HZ75V`, `R_100`, `CRASH500`, `BOOM500`, `stpRNG`
-- **Macro Financial & Commodity Markets (`H1` / `H4`)**: Gold (`XAUUSD`), Euro/USD (`EURUSD`), and Nasdaq 100 (`US100`)
+Quantitative market research, walk-forward AI signal engine, interactive Telegram bot, and risk-managed Deriv MT5 execution platform covering **25 instruments**:
+- **Deriv Synthetic Indices (`22` pairs, `H1` / `H4` / `M1`)**: Volatility `10 / 25 / 50 / 75 / 100` (`R_*` & `1HZ*V`), `BOOM300N/500/1000`, `CRASH300N/500/1000`, Step (`stpRNG`), and Jump `10/25/50/75/100` (`JD10..JD100`)
+- **Macro Financial & Commodity Markets (`3` pairs, `H1` / `H4`)**: Gold (`XAUUSD`), Euro/USD (`EURUSD`), and Nasdaq 100 (`US100`)
 
-## Architecture (v3.00)
+## Architecture (v3.10)
 
-- `src/mero_trade/config.py`: Instrument specs, `USD_CORRELATED_SYMBOLS`, `FINANCIAL_SESSION_HOURS_UTC`, conviction-tiered risk sizing (`0.50%` A+ / `0.25%` Standard, `2.5%` max heat), spread/counter-spike guards, and cooldown defaults.
-- `scripts/MeroTradeBridgeEA.mq5` (v3.00) & `src/mero_trade/data/mt5_client.py`: Zero-password Deriv MT5 Desktop Bridge featuring:
-  - Per-order queue (`inbox/<ORDER_ID>.csv` & `ack/<ORDER_ID>.csv`) with deduplication and live ask/bid SL/TP placement
+- `src/mero_trade/config.py`: 25 instrument specs (`DEFAULT_LIVE_PORTFOLIO`), `USD_CORRELATED_SYMBOLS`, `FINANCIAL_SESSION_HOURS_UTC`, `max_synthetic_open_positions=3` (reserving slots for financial markets), conviction-tiered risk sizing (`0.50%` A+ / `0.25%` Standard, `2.5%` max heat), all-Boom/Crash counter-spike guard, and macro news blackout rules.
+- `scripts/MeroTradeBridgeEA.mq5` (v3.10) & `src/mero_trade/data/mt5_client.py`: Zero-password Deriv MT5 Desktop Bridge featuring:
+  - Bar-change H1/H4 refresh across all 25 symbols (>90% lower disk I/O), live `symbol_specs.csv`, and `closed_trades.csv` 60-day history export
+  - **Native Economic Calendar Export**: `economic_calendar.csv` via MQL5 `CalendarValueHistory()` for USD/EUR/GBP/JPY High/Medium releases
   - **Active MT5 Trade Management**: automatic `+1.0R` breakeven move, `+1.3R` trailing stop, and `24h` stalled-trade time-stop
-  - Live `symbol_specs.csv` spread/tick-value export, `closed_trades.csv` 60-day history export, and `H1` (60s) / `H4` (300s) bar refresh
-- `src/mero_trade/ml/live_scanner.py` & `pipeline.py`: Multi-timeframe **`H4 + H1` scanner** combining `H4` trend context, `26` causal features (including `ADX(14)`, `tick_volume` z-score, wick ratios, swing distances, cyclical UTC session features, `EMA50` slope), validation-calibrated **Triple-Barrier** ensembles (`PlattCalibrator`), and a hard `ROC-AUC >= 0.54` admission gate.
+- `src/mero_trade/data/news_client.py`: **2-Layer Macro News & Economic Calendar Engine** enforcing `-45m / +30m` High-Impact release blackout windows (MT5 calendar + Faireconomy web fallback) and deterministic RSS macro headline sentiment scoring strictly on financial markets (`XAUUSD`, `EURUSD`, `US100`).
+- `src/mero_trade/ml/live_scanner.py` & `pipeline.py`: Multi-timeframe **`H4 + H1` fast-cached scanner** with tail-byte epoch skip, staggered retrains, `26` causal features, validation-calibrated **Triple-Barrier** ensembles (`PlattCalibrator`), and a hard `ROC-AUC >= 0.54` admission gate.
 - `src/mero_trade/execution/feedback.py`, `risk.py` & `mt5_adapter.py`: Closed-trade attribution, auto-cooldown after 2 consecutive losses, persisted `risk_state.json`, live spread spike & USD correlation caps, `45m` TTL + `0.5x ATR` drift validation on approval.
 - `src/mero_trade/backtest/engine.py`: Execution-matched bar-by-bar SL/TP/BE/trailing simulator alongside cost-aware strategy validation.
-- `src/mero_trade/notifications/telegram_bot.py` & `telegram_setup.py`: Interactive Telegram Signal Bot (`/scan`, `/signal`, `/status`, `/performance`, `/reset_cooldown`, `/mode [semi|auto|signal]`, `/kill` 2-step confirmation, `/resume`, automated UTC daily digest).
+- `src/mero_trade/notifications/telegram_bot.py` & `telegram_setup.py`: Interactive Telegram Signal Bot (`/scan` chunked across 4 asset groups, `/news`, `/signal`, `/status`, `/performance`, `/reset_cooldown`, `/mode [semi|auto|signal]`, `/kill` 2-step confirmation, `/resume`, 15m pre-news trade alerts, and UTC daily digest).
 
 ## Quick Start
 
 ```powershell
-# 1. Run all 17 unit test suites
+# 1. Run all 21 unit test suites
 $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe tests\test_pipeline.py
 
 # 2. Run Higher-Timeframe (H1) Multi-Asset Audit + MT5 & Telegram Demo Verification

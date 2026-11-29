@@ -46,6 +46,7 @@ class TelegramSignalBot:
             if sig.tp_hit_prob > 0.0
             else ""
         )
+        news_line = f"<b>Macro / News:</b> <code>{sig.news_context}</code>\n" if sig.news_context else ""
 
         return (
             f"<b>📊 MERO TRADE AI SIGNAL [{timeframe}]</b>\n"
@@ -57,6 +58,7 @@ class TelegramSignalBot:
             f"<b>Market Regime:</b> <code>{sig.regime_label}</code>\n"
             f"<b>Calibrated Confidence:</b> <b>{sig.confidence:.1%}</b>\n"
             f"{tp_line}"
+            f"{news_line}"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"<b>Entry Price:</b> <code>{sig.entry_price}</code>\n"
             f"<b>Stop Loss (SL):</b> <code>{sig.stop_loss}</code>\n"
