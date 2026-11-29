@@ -1,9 +1,9 @@
 //+------------------------------------------------------------------+
 //|                                            MeroTradeBridgeEA.mq5 |
-//| Mero Trade v3.10 Bridge, Trade Mgmt, Economic Calendar & Feedback|
+//| Mero Trade v3.11 Bridge, Trade Mgmt, Economic Calendar & Feedback|
 //+------------------------------------------------------------------+
 #property copyright "Mero Trade Quantitative Platform"
-#property version   "3.10"
+#property version   "3.11"
 #property strict
 
 #include <Trade\Trade.mqh>
@@ -446,6 +446,11 @@ void ManageOpenPositions()
          continue;
 
       string sym      = PositionGetString(POSITION_SYMBOL);
+      if(SymbolInfoInteger(sym, SYMBOL_TRADE_MODE) != SYMBOL_TRADE_MODE_FULL)
+         continue;
+      MqlTick lastTick;
+      if(!SymbolInfoTick(sym, lastTick) || (TimeCurrent() - lastTick.time) > 300)
+         continue;
       long   posType  = PositionGetInteger(POSITION_TYPE);
       double pOpen    = PositionGetDouble(POSITION_PRICE_OPEN);
       double sl       = PositionGetDouble(POSITION_SL);
@@ -651,10 +656,13 @@ void ProcessSingleOrderFile(string relPath)
    double tp      = StringToDouble(FileReadString(hIn));
    double slDist  = 0.0;
    double tpDist  = 0.0;
+   long   createdEpoch = 0;
    if(!FileIsEnding(hIn))
       slDist = StringToDouble(FileReadString(hIn));
    if(!FileIsEnding(hIn))
       tpDist = StringToDouble(FileReadString(hIn));
+   if(!FileIsEnding(hIn))
+      createdEpoch = (long)StringToInteger(FileReadString(hIn));
 
    FileClose(hIn);
    FileDelete(relPath, FILE_COMMON);
@@ -662,6 +670,12 @@ void ProcessSingleOrderFile(string relPath)
    if(orderId == "" || IsOrderProcessed(orderId))
       return;
    MarkOrderProcessed(orderId);
+
+   if(cmd != "KILL_SWITCH" && createdEpoch > 0 && (TimeGMT() - createdEpoch) > 180)
+   {
+      WriteOrderAck(orderId, cmd, sym, "EXPIRED_STALE_INBOX");
+      return;
+   }
 
    string status = "ERROR";
    if(cmd == "KILL_SWITCH")
@@ -786,7 +800,7 @@ int OnInit()
    ExportClosedTrades();
    ExportEconomicCalendar();
    EventSetTimer(InpTimerSeconds);
-   Print("MeroTradeBridgeEA v3.10 initialized. 25 symbols, BE/Trailing/TimeStop, live specs, Calendar & feedback active.");
+   Print("MeroTradeBridgeEA v3.11 initialized. 25 symbols, BE/Trailing/TimeStop, live specs, Calendar & feedback active.");
    return(INIT_SUCCEEDED);
 }
 

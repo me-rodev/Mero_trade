@@ -236,10 +236,11 @@ class MT5BrokerAdapter(BrokerAdapter):
         sl_dist: float = 0.0,
         tp_dist: float = 0.0,
     ) -> Path:
-        """Atomically queue a per-order command CSV and optionally mirror legacy inbox if v2.00 EA is not yet active."""
+        """Atomically queue a per-order command CSV with UTC creation timestamp and legacy fallback."""
         self.inbox_dir.mkdir(parents=True, exist_ok=True)
         tmp_path = self.inbox_dir / f"{order_id}.tmp"
         final_path = self.inbox_dir / f"{order_id}.csv"
+        created_epoch = int(time.time())
         with open(tmp_path, "w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow(
@@ -252,6 +253,7 @@ class MT5BrokerAdapter(BrokerAdapter):
                     f"{tp:.5f}",
                     f"{sl_dist:.5f}",
                     f"{tp_dist:.5f}",
+                    str(created_epoch),
                 ]
             )
         os.replace(tmp_path, final_path)
@@ -265,6 +267,17 @@ class MT5BrokerAdapter(BrokerAdapter):
                 writer.writerow([order_id, cmd, symbol, f"{lots:.4f}", f"{sl:.5f}", f"{tp:.5f}"])
 
         return final_path
+
+    def get_mt5_heartbeat_status(self, max_stale_sec: float = 90.0) -> Tuple[bool, float]:
+        """Check whether Deriv MT5 EA has updated account_state.csv within max_stale_sec."""
+        acc_file = self.bridge_dir / "account_state.csv"
+        if not acc_file.exists():
+            return False, -1.0
+        try:
+            age_sec = max(0.0, time.time() - acc_file.stat().st_mtime)
+            return age_sec <= float(max_stale_sec), age_sec
+        except OSError:
+            return False, -1.0
 
     def wait_for_ack(self, order_id: str, wait_sec: float = 5.0) -> Optional[str]:
         """Poll per-order ack directory (and legacy orders_ack.csv fallback) until MT5 responds or timeout."""
@@ -404,7 +417,9 @@ class MT5BrokerAdapter(BrokerAdapter):
             except (OSError, ValueError, KeyError):
                 pass
 
-        if synced_pos:
+        mt5_online, stale_sec = self.get_mt5_heartbeat_status(max_stale_sec=90.0)
+
+        if synced_pos and mt5_online:
             now = time.time()
             for sym in list(self.account_state.open_positions.keys()):
                 if sym not in live_symbols:
@@ -423,6 +438,8 @@ class MT5BrokerAdapter(BrokerAdapter):
             "synced": synced_acc or synced_pos,
             "synced_account": synced_acc,
             "synced_positions": synced_pos,
+            "mt5_online": mt5_online,
+            "stale_seconds": round(stale_sec, 1),
             "balance": balance,
             "equity": equity,
             "margin_free": margin_free,
@@ -552,6 +569,22 @@ class MT5BrokerAdapter(BrokerAdapter):
             return {"order_id": order_id, "status": "NOT_FOUND_OR_ALREADY_PROCESSED"}
 
         decision = self.pending_approvals[order_id]
+        if (self.bridge_dir / "account_state.csv").exists():
+            mt5_online, stale_sec = self.get_mt5_heartbeat_status(max_stale_sec=90.0)
+            if not mt5_online:
+                stale_min = max(1, int(stale_sec // 60))
+                rec = {
+                    "order_id": order_id,
+                    "status": "MT5_TERMINAL_OFFLINE",
+                    "symbol": decision.signal.symbol,
+                    "reason": (
+                        f"Deriv MT5 / MeroTradeBridgeEA has been offline for {stale_min}m. "
+                        "Open Deriv MT5, attach MeroTradeBridgeEA v3.11, and turn Algo Trading GREEN before approving."
+                    ),
+                }
+                self.audit_log.append(rec)
+                return rec
+
         created_at = self._pending_created_at.get(order_id, time.time())
         age_sec = time.time() - created_at
         if age_sec > float(self.risk_manager.config.signal_ttl_sec):

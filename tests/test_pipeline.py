@@ -1,6 +1,7 @@
 """Unit test suite for Mero Trade data cleaning, randomness audit, leak-free ML split, backtester, risk engine, MT5 queue/sync, and H1 scanner."""
 
 import csv
+import os
 from pathlib import Path
 import tempfile
 import time
@@ -792,6 +793,78 @@ def test_scanner_warm_cache_speed_and_chunked_telegram_scan() -> None:
         assert f"/signal_{sym}" in rejoined
 
 
+def test_mt5_offline_heartbeat_guard_stale_inbox_and_live_data_check() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir)
+        acc_file = tmp_path / "account_state.csv"
+        with open(acc_file, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["epoch", "balance", "equity", "margin_free", "trade_mode", "open_mero_count", "total_account_positions"])
+            w.writerow([int(time.time()) - 300, "10000.00", "10000.00", "9800.00", 0, 0, 0])
+
+        # Backdate mtime 300s to simulate Deriv MT5 closed / EA stopped
+        stale_ts = time.time() - 300.0
+        os.utime(acc_file, (stale_ts, stale_ts))
+
+        state = AccountState()
+        rm = RiskManager()
+        adapter = MT5BrokerAdapter(bridge_dir=tmp_path, account_state=state, allow_live_trading=False, risk_manager=rm)
+        bot = TelegramSignalBot(adapter=adapter, outbox_path=tmp_path / "telegram_outbox.json")
+        scanner = LiveH1Scanner(bridge_dir=tmp_path)
+
+        sync_stale = adapter.sync_account_state()
+        assert sync_stale["synced"] is True
+        assert sync_stale["mt5_online"] is False
+        assert sync_stale["stale_seconds"] >= 290.0
+
+        sig = TradeSignal("BOOM500", 1, 5850.0, 5815.0, 5920.0, 0.56, "S2_H1")
+        dec = rm.evaluate_signal(sig, state, mode=ExecutionMode.SEMI_AUTO)
+        oid = adapter.dispatch_decision(dec)["order_id"]
+
+        blocked_offline = adapter.approve_pending_order(oid)
+        assert blocked_offline["status"] == "MT5_TERMINAL_OFFLINE"
+        assert list((tmp_path / "inbox").glob("*.csv")) == []
+
+        # Refresh account_state.csv mtime -> approval succeeds and writes 9 columns (including created_epoch)
+        now_ts = time.time()
+        os.utime(acc_file, (now_ts, now_ts))
+        approved = adapter.approve_pending_order(oid)
+        assert approved["status"] == "ORDER_SENT_TO_MT5_DEMO"
+        inbox_row = (tmp_path / "inbox" / f"{oid}.csv").read_text(encoding="utf-8").strip().split(",")
+        assert len(inbox_row) == 9
+        assert int(inbox_row[8]) >= int(now_ts) - 5
+
+        # require_live_data=True must refuse simulated fallback signals
+        sim_cand = LiveSignalCandidate(
+            symbol="JD100",
+            timeframe="H1",
+            bar_epoch=1795611600,
+            direction=1,
+            entry_price=2419.68,
+            stop_loss=2321.26,
+            take_profit=2616.52,
+            atr=65.0,
+            confidence=0.55,
+            ai_prob_up=0.55,
+            strategy_id="S1_Trend_Breakout_H1",
+            regime_label="regime_1",
+            data_source="structural_reference_H1",
+        )
+        refused = dispatch_candidate_to_bot(
+            cand=sim_cand,
+            scanner=scanner,
+            rm=rm,
+            state=state,
+            adapter=adapter,
+            bot=bot,
+            mode=ExecutionMode.SEMI_AUTO,
+            token="",
+            chat_id="",
+            require_live_data=True,
+        )
+        assert refused["adapter_status"] == "BLOCKED_NON_LIVE_DATA"
+
+
 if __name__ == "__main__":
     test_data_validation_and_cleaning()
     test_randomness_audit_on_synthetic_martingale()
@@ -814,4 +887,5 @@ if __name__ == "__main__":
     test_economic_calendar_blackout_guard_financial_vs_synthetic()
     test_macro_news_headline_sentiment_veto_and_briefing()
     test_scanner_warm_cache_speed_and_chunked_telegram_scan()
-    print("ALL 21 UNIT TEST SUITES PASSED.")
+    test_mt5_offline_heartbeat_guard_stale_inbox_and_live_data_check()
+    print("ALL 22 UNIT TEST SUITES PASSED.")

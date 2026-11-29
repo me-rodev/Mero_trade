@@ -146,12 +146,13 @@ MT5_RETCODE_HINTS: Dict[str, str] = {
     "FAILED_10016": "⚠️ MT5 Retcode 10016 (Invalid SL/TP stop distance).",
     "FAILED_10018": "⚠️ MT5 Retcode 10018 (Market is currently closed).",
     "FAILED_10019": "⚠️ MT5 Retcode 10019 (Insufficient free margin on Demo account).",
+    "EXPIRED_STALE_INBOX": "⌛ Order arrived at MT5 >3m late and was skipped for safety.",
 }
 
 
 def format_mt5_ack_explanation(ack: Optional[str]) -> str:
     if not ack:
-        return "⏳ Pending EA timer poll (ensure MeroTradeBridgeEA v3.10 is attached to 1 open chart)."
+        return "⏳ Pending EA timer poll (ensure MeroTradeBridgeEA v3.11 is attached to 1 open chart and Algo Trading is GREEN)."
     for code, hint in MT5_RETCODE_HINTS.items():
         if code in ack:
             return f"<code>{ack}</code>\n{hint}"
@@ -190,9 +191,9 @@ def build_welcome_html(
     equity_str = f"${sync_info['equity']:,.2f}" if sync_info and sync_info.get("synced") else "Syncing with MT5..."
     open_cnt = sync_info.get("open_positions_count", 0) if sync_info else 0
     return (
-        f"<b>🤖 Mero Trade v3.10 AI &amp; MT5 Control (@{bot_username})</b>\n"
+        f"<b>🤖 Mero Trade v3.11 AI &amp; MT5 Control (@{bot_username})</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"✅ <b>Deriv MT5 Bridge:</b> <code>MeroTradeBridgeEA v3.10</code> (BE/Trailing + Feedback + Calendar)\n"
+        f"✅ <b>Deriv MT5 Bridge:</b> <code>MeroTradeBridgeEA v3.11</code> (BE/Trailing + Feedback + Calendar)\n"
         f"✅ <b>Engine:</b> <code>H4+H1 Confluence</code> | <code>Triple-Barrier AI</code> | <code>Macro News Guard</code>\n"
         f"✅ <b>Execution Mode:</b> <code>{mode.value}</code>\n"
         f"✅ <b>Demo Equity:</b> <code>{equity_str}</code> | <b>Open Slots:</b> <code>{open_cnt}/{max_positions}</code> (max 3 syn)\n"
@@ -241,6 +242,11 @@ def format_scan_summary_html(candidates: List[LiveSignalCandidate]) -> str:
             continue
         lines.append(f"\n<b>{header}:</b>")
         for cand in group:
+            if cand.data_source != "deriv_mt5_ea_bridge_live":
+                lines.append(
+                    f"• <b>{cand.symbol}</b> 📡 <code>Waiting for MT5 EA (no live bars)</code> — /signal_{cand.symbol}"
+                )
+                continue
             decimals = symbol_price_decimals(cand.symbol)
             h4_icon = "H4↑" if cand.h4_trend == 1 else ("H4↓" if cand.h4_trend == -1 else "H4↔")
             tier_tag = " [A+]" if cand.conviction_tier == "A_PLUS" else (" [STD]" if cand.conviction_tier == "STANDARD" else "")
@@ -288,9 +294,16 @@ def format_status_html(
     perf = adapter.feedback_engine.get_performance_summary()
     cd_cnt = len(perf["active_cooldowns"])
 
-    sync_badge = "Live MT5 Synced" if sync_info.get("synced") else "Local State (waiting for EA v3.10 export)"
+    if sync_info.get("synced"):
+        if sync_info.get("mt5_online", True):
+            sync_badge = "Live MT5 Synced"
+        else:
+            stale_min = max(1, int(float(sync_info.get("stale_seconds", 0.0)) // 60))
+            sync_badge = f"⚠️ MT5 EA OFFLINE (last sync {stale_min}m ago)"
+    else:
+        sync_badge = "Local State (waiting for EA v3.11 export)"
     return (
-        f"<b>📈 MERO TRADE v3.10 ACCOUNT STATUS</b>\n"
+        f"<b>📈 MERO TRADE v3.11 ACCOUNT STATUS</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"<b>Sync Source:</b> <code>{sync_badge}</code>\n"
         f"<b>Execution Mode:</b> <code>{mode.value}</code>\n"
@@ -318,8 +331,32 @@ def dispatch_candidate_to_bot(
     token: str,
     chat_id: str,
     notify_if_blocked: bool = False,
+    require_live_data: bool = False,
 ) -> Dict[str, Any]:
     """Evaluate a LiveSignalCandidate through RiskManager, publish approved signals to Telegram, and handle FULL_AUTO MT5 sync."""
+    if require_live_data and cand.data_source != "deriv_mt5_ea_bridge_live":
+        reason = (
+            f"No live MT5 candle export found for {cand.symbol} (source={cand.data_source}). "
+            "Open Deriv MT5, reload MeroTradeBridgeEA v3.11 on 1 chart, and ensure Algo Trading is GREEN."
+        )
+        logger.warning("Refused non-live signal dispatch for %s: %s", cand.symbol, reason)
+        if notify_if_blocked and token and chat_id:
+            _tg_api_call(
+                token,
+                "sendMessage",
+                {
+                    "chat_id": chat_id,
+                    "text": f"⚠️ <b>No Live MT5 Data ({cand.symbol}):</b>\n<code>{reason}</code>",
+                    "parse_mode": "HTML",
+                },
+            )
+        return {
+            "order_id": "NONE",
+            "adapter_status": "BLOCKED_NON_LIVE_DATA",
+            "reason": reason,
+            "delivered_live_telegram": False,
+        }
+
     sig = scanner.to_trade_signal(cand)
     live_spec = adapter.get_live_symbol_spec(cand.symbol)
     in_cd, cd_reason = adapter.feedback_engine.is_in_cooldown(cand.symbol, cand.strategy_id)
@@ -525,6 +562,7 @@ def run_telegram_bot_service(
                         token=token,
                         chat_id=chat_id,
                         notify_if_blocked=False,
+                        require_live_data=True,
                     )
                 last_scan_ts = time.time()
             except Exception as exc:
@@ -578,6 +616,8 @@ def run_telegram_bot_service(
                         )
                     elif status == "BLOCKED_KILL_SWITCH_ENGAGED":
                         reply_html = "⚠️ <b>Order Blocked:</b> Kill switch is currently engaged. Send /resume first."
+                    elif status == "MT5_TERMINAL_OFFLINE":
+                        reply_html = f"⚠️ <b>Order Not Sent — MT5 Terminal Offline:</b>\n<code>{res.get('reason', 'Deriv MT5 is offline.')}</code>"
                     elif status == "EXPIRED_SIGNAL_TTL":
                         reply_html = f"⌛ <b>Signal Card Expired:</b>\n<code>{res.get('reason', 'Exceeded 45m TTL.')}</code>"
                     elif status == "EXPIRED_PRICE_DRIFT":
@@ -652,7 +692,21 @@ def run_telegram_bot_service(
                                     req_sym = known
                                     break
                         cand = scanner.analyze_symbol(req_sym, force_directional=False)
-                        if cand.direction == 0:
+                        if cand.data_source != "deriv_mt5_ea_bridge_live":
+                            _tg_api_call(
+                                token,
+                                "sendMessage",
+                                {
+                                    "chat_id": chat_id,
+                                    "text": (
+                                        f"⚠️ <b>No Live MT5 Data for {cand.symbol}</b>\n"
+                                        "Open Deriv MT5, reload <code>MeroTradeBridgeEA v3.11</code> on 1 chart, "
+                                        "and make sure Algo Trading is GREEN (Ctrl+E)."
+                                    ),
+                                    "parse_mode": "HTML",
+                                },
+                            )
+                        elif cand.direction == 0:
                             news_line = f"<b>Macro / News:</b> <code>{cand.news_context}</code>\n" if cand.news_context else ""
                             _tg_api_call(
                                 token,
@@ -683,6 +737,7 @@ def run_telegram_bot_service(
                                 token=token,
                                 chat_id=chat_id,
                                 notify_if_blocked=True,
+                                require_live_data=True,
                             )
                     elif text.startswith("/performance") or text.startswith("/report"):
                         adapter.sync_account_state()
