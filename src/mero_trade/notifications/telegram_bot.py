@@ -40,7 +40,9 @@ class TelegramSignalBot:
         tp_dist = abs(sig.take_profit - sig.entry_price)
         rr_ratio = (tp_dist / stop_dist) if stop_dist > 0 else 0.0
         h4_str = "BULL ↑" if sig.h4_trend == 1 else ("BEAR ↓" if sig.h4_trend == -1 else "RANGE ↔")
-        tier_label = "A+ (0.50% Risk)" if sig.conviction_tier == "A_PLUS" else "STANDARD (0.25% Risk)"
+        a_pct = self.adapter.risk_manager.config.risk_per_trade_pct
+        s_pct = self.adapter.risk_manager.config.standard_risk_per_trade_pct
+        tier_label = f"A+ ({a_pct:.2%} Risk)" if sig.conviction_tier == "A_PLUS" else f"STANDARD ({s_pct:.2%} Risk)"
         tp_line = (
             f"<b>TP-Hit Prob / Exp R:</b> <code>{sig.tp_hit_prob:.1%}</code> | <code>{sig.expected_r:+.2f}R</code>\n"
             if sig.tp_hit_prob > 0.0

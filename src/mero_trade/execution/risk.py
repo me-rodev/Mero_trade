@@ -166,6 +166,20 @@ class RiskManager:
                     f"REJECTED: Max synthetic positions reached ({open_syn}/{self.config.max_synthetic_open_positions}; reserving slots for financial markets).",
                 )
 
+        # 4c. Cap concurrent Jump-index positions to limit sudden bidirectional gap risk
+        if sig_spec is not None and sig_spec.category == "synthetic_jump":
+            open_jump = sum(
+                1
+                for sym in state.open_positions
+                if sym in ALL_INSTRUMENTS and ALL_INSTRUMENTS[sym].category == "synthetic_jump"
+            )
+            if open_jump >= self.config.max_jump_open_positions:
+                return self._reject(
+                    mode,
+                    signal,
+                    f"REJECTED: Max Jump-index positions reached ({open_jump}/{self.config.max_jump_open_positions}; gap-risk cap).",
+                )
+
         # 5. Counter-spike gap protection for Jump-Drift synthetic indices
         is_counter_spike = (signal.symbol.startswith("CRASH") and signal.direction == 1) or (
             signal.symbol.startswith("BOOM") and signal.direction == -1

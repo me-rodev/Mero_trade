@@ -1,9 +1,9 @@
 //+------------------------------------------------------------------+
 //|                                            MeroTradeBridgeEA.mq5 |
-//| Mero Trade v3.11 Bridge, Trade Mgmt, Economic Calendar & Feedback|
+//| Mero Trade v3.12 Bridge, Trade Mgmt, Economic Calendar & Feedback|
 //+------------------------------------------------------------------+
 #property copyright "Mero Trade Quantitative Platform"
-#property version   "3.11"
+#property version   "3.12"
 #property strict
 
 #include <Trade\Trade.mqh>
@@ -18,7 +18,8 @@ input double InpBreakevenR       = 1.0;        // Profit R-multiple trigger for 
 input bool   InpEnableTrailing   = true;       // Engage proportional ATR trailing stop
 input double InpTrailStartR      = 1.3;        // Profit R-multiple trigger to start trailing
 input double InpTrailDistanceR   = 0.8;        // Trailing distance as multiple of initial SL distance
-input int    InpMaxHoldHours     = 24;         // Close stalled trades after N hours (0=disabled)
+input int    InpMaxHoldHours     = 36;         // Close stalled trades after N real open H1 bars (0=disabled)
+input bool   InpCloseFinancialBeforeWeekend = false; // Prop-firm mode: close FX/Gold/US100 Friday 21:30 UTC
 
 CTrade ExtTrade;
 string ExtBridgeFolder         = "mero_trade";
@@ -473,10 +474,29 @@ void ManageOpenPositions()
       double curMove   = (posType == POSITION_TYPE_BUY) ? (curPrice - pOpen) : (pOpen - curPrice);
       double currentR  = curMove / initialR;
 
-      if(InpMaxHoldHours > 0 && (now - openTs) >= (InpMaxHoldHours * 3600) && currentR < 0.5)
+      if(InpCloseFinancialBeforeWeekend)
       {
-         ExtTrade.PositionClose(ticket);
-         continue;
+         string canonSym = ResolveCanonicalSymbol(sym);
+         if(canonSym == "EURUSD" || canonSym == "XAUUSD" || canonSym == "US100")
+         {
+            MqlDateTime gmtDt;
+            TimeToStruct(TimeGMT(), gmtDt);
+            if(gmtDt.day_of_week == 5 && (gmtDt.hour > 21 || (gmtDt.hour == 21 && gmtDt.min >= 30)))
+            {
+               ExtTrade.PositionClose(ticket);
+               continue;
+            }
+         }
+      }
+
+      if(InpMaxHoldHours > 0 && openTs > 0 && currentR < 0.5 && spreadPts <= (0.20 * initialR))
+      {
+         int openBarsHeld = Bars(sym, PERIOD_H1, openTs, now) - 1;
+         if(openBarsHeld >= InpMaxHoldHours)
+         {
+            ExtTrade.PositionClose(ticket);
+            continue;
+         }
       }
 
       int    stopsLvl   = (int)SymbolInfoInteger(sym, SYMBOL_TRADE_STOPS_LEVEL);
@@ -800,7 +820,7 @@ int OnInit()
    ExportClosedTrades();
    ExportEconomicCalendar();
    EventSetTimer(InpTimerSeconds);
-   Print("MeroTradeBridgeEA v3.11 initialized. 25 symbols, BE/Trailing/TimeStop, live specs, Calendar & feedback active.");
+   Print("MeroTradeBridgeEA v3.12 initialized. 25 symbols, BE/Trailing/36h-BarStop, live specs, Calendar & feedback active.");
    return(INIT_SUCCEEDED);
 }
 

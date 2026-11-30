@@ -579,7 +579,7 @@ class MT5BrokerAdapter(BrokerAdapter):
                     "symbol": decision.signal.symbol,
                     "reason": (
                         f"Deriv MT5 / MeroTradeBridgeEA has been offline for {stale_min}m. "
-                        "Open Deriv MT5, attach MeroTradeBridgeEA v3.11, and turn Algo Trading GREEN before approving."
+                        "Open Deriv MT5, attach MeroTradeBridgeEA v3.12, and turn Algo Trading GREEN before approving."
                     ),
                 }
                 self.audit_log.append(rec)

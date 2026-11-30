@@ -305,7 +305,7 @@ class LiveH1Scanner:
         return cleaned, str(cleaned["source"].iloc[0]), None, None
 
     def _load_h4_candles(self, symbol: str, df_h1: pd.DataFrame, source_dir: Optional[Path] = None) -> pd.DataFrame:
-        """Load MT5-exported H4 candles from the same source directory if aligned, else resample from H1."""
+        """Load MT5-exported H4 candles from the same H1 source dir if aligned, else resample from H1."""
         if source_dir is not None:
             try:
                 p = source_dir / f"{symbol}_H4_candles.csv"

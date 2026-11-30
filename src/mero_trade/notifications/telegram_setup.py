@@ -152,7 +152,7 @@ MT5_RETCODE_HINTS: Dict[str, str] = {
 
 def format_mt5_ack_explanation(ack: Optional[str]) -> str:
     if not ack:
-        return "⏳ Pending EA timer poll (ensure MeroTradeBridgeEA v3.11 is attached to 1 open chart and Algo Trading is GREEN)."
+        return "⏳ Pending EA timer poll (ensure MeroTradeBridgeEA v3.12 is attached to 1 open chart and Algo Trading is GREEN)."
     for code, hint in MT5_RETCODE_HINTS.items():
         if code in ack:
             return f"<code>{ack}</code>\n{hint}"
@@ -191,14 +191,14 @@ def build_welcome_html(
     equity_str = f"${sync_info['equity']:,.2f}" if sync_info and sync_info.get("synced") else "Syncing with MT5..."
     open_cnt = sync_info.get("open_positions_count", 0) if sync_info else 0
     return (
-        f"<b>🤖 Mero Trade v3.11 AI &amp; MT5 Control (@{bot_username})</b>\n"
+        f"<b>🤖 Mero Trade v3.12 AI &amp; MT5 Control (@{bot_username})</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"✅ <b>Deriv MT5 Bridge:</b> <code>MeroTradeBridgeEA v3.11</code> (BE/Trailing + Feedback + Calendar)\n"
+        f"✅ <b>Deriv MT5 Bridge:</b> <code>MeroTradeBridgeEA v3.12</code> (BE/Trailing + 36h Bar Stop + Calendar)\n"
         f"✅ <b>Engine:</b> <code>H4+H1 Confluence</code> | <code>Triple-Barrier AI</code> | <code>Macro News Guard</code>\n"
         f"✅ <b>Execution Mode:</b> <code>{mode.value}</code>\n"
-        f"✅ <b>Demo Equity:</b> <code>{equity_str}</code> | <b>Open Slots:</b> <code>{open_cnt}/{max_positions}</code> (max 3 syn)\n"
+        f"✅ <b>Demo Equity:</b> <code>{equity_str}</code> | <b>Open Slots:</b> <code>{open_cnt}/{max_positions}</code> (max 17 syn / 3 jump)\n"
         f"✅ <b>Portfolio ({len(DEFAULT_LIVE_PORTFOLIO)} pairs):</b> <code>3 Financial + 22 Deriv Synthetics</code>\n"
-        f"✅ <b>Risk Guardrails:</b> <code>0.25%–0.50%</code>/trade | <code>2.5%</code> heat | <code>3.0%</code> daily | <code>10.0%</code> DD\n"
+        f"✅ <b>Risk Guardrails:</b> <code>0.18%–0.30%</code>/trade | <code>4.0%</code> heat | <code>4.5%</code> daily | <code>10.0%</code> DD\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"<b>Commands:</b>\n"
         f"• /scan — Multi-timeframe H4+H1 scan across all {len(DEFAULT_LIVE_PORTFOLIO)} markets\n"
@@ -301,9 +301,9 @@ def format_status_html(
             stale_min = max(1, int(float(sync_info.get("stale_seconds", 0.0)) // 60))
             sync_badge = f"⚠️ MT5 EA OFFLINE (last sync {stale_min}m ago)"
     else:
-        sync_badge = "Local State (waiting for EA v3.11 export)"
+        sync_badge = "Local State (waiting for EA v3.12 export)"
     return (
-        f"<b>📈 MERO TRADE v3.11 ACCOUNT STATUS</b>\n"
+        f"<b>📈 MERO TRADE v3.12 ACCOUNT STATUS</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"<b>Sync Source:</b> <code>{sync_badge}</code>\n"
         f"<b>Execution Mode:</b> <code>{mode.value}</code>\n"
@@ -311,7 +311,7 @@ def format_status_html(
         f"<code>${state.current_equity:,.2f}</code>\n"
         f"<b>Free Margin:</b> <code>${sync_info.get('margin_free', state.current_equity):,.2f}</code>\n"
         f"<b>Portfolio Heat:</b> <code>${heat_used:.2f} / ${max_heat:.2f}</code>\n"
-        f"<b>Concurrent Positions:</b> <code>{open_cnt} / {max_pos}</code> (max <code>{rm.config.max_synthetic_open_positions}</code> synthetic)\n"
+        f"<b>Concurrent Positions:</b> <code>{open_cnt} / {max_pos}</code> (max <code>{rm.config.max_synthetic_open_positions}</code> syn, <code>{rm.config.max_jump_open_positions}</code> jump)\n"
         + "\n".join(pos_lines)
         + f"\n<b>Closed Deals:</b> <code>{perf['wins']}W/{perf['losses']}L (${perf['net_pnl']:+.2f})</code> | "
         f"<b>Cooldowns:</b> <code>{cd_cnt}</code>\n"
@@ -337,7 +337,7 @@ def dispatch_candidate_to_bot(
     if require_live_data and cand.data_source != "deriv_mt5_ea_bridge_live":
         reason = (
             f"No live MT5 candle export found for {cand.symbol} (source={cand.data_source}). "
-            "Open Deriv MT5, reload MeroTradeBridgeEA v3.11 on 1 chart, and ensure Algo Trading is GREEN."
+            "Open Deriv MT5, reload MeroTradeBridgeEA v3.12 on 1 chart, and ensure Algo Trading is GREEN."
         )
         logger.warning("Refused non-live signal dispatch for %s: %s", cand.symbol, reason)
         if notify_if_blocked and token and chat_id:
@@ -700,7 +700,7 @@ def run_telegram_bot_service(
                                     "chat_id": chat_id,
                                     "text": (
                                         f"⚠️ <b>No Live MT5 Data for {cand.symbol}</b>\n"
-                                        "Open Deriv MT5, reload <code>MeroTradeBridgeEA v3.11</code> on 1 chart, "
+                                        "Open Deriv MT5, reload <code>MeroTradeBridgeEA v3.12</code> on 1 chart, "
                                         "and make sure Algo Trading is GREEN (Ctrl+E)."
                                     ),
                                     "parse_mode": "HTML",

@@ -476,14 +476,15 @@ MT5_NASDAQ_ALIASES: Tuple[str, ...] = ("US100", "USTEC", "NAS100", "US Tech 100"
 class RiskConfig:
     """Hard risk limits applied across all execution modes."""
 
-    risk_per_trade_pct: float = 0.005  # 0.5% A+ risk per trade
-    standard_risk_per_trade_pct: float = 0.0025  # 0.25% standard risk per trade
+    risk_per_trade_pct: float = 0.003  # 0.30% A+ risk per trade
+    standard_risk_per_trade_pct: float = 0.0018  # 0.18% standard risk per trade
     max_risk_per_trade_pct: float = 0.01  # 1.0% hard cap
-    max_portfolio_heat_pct: float = 0.025  # 2.5% max concurrent open risk across active positions
-    daily_loss_limit_pct: float = 0.03  # 3.0% daily stop
+    max_portfolio_heat_pct: float = 0.04  # 4.0% max concurrent active risk (fits 20 positions)
+    daily_loss_limit_pct: float = 0.045  # 4.5% daily stop
     max_drawdown_breaker_pct: float = 0.10  # 10.0% circuit breaker
-    max_open_positions: int = 5
-    max_synthetic_open_positions: int = 3  # Reserve >=2 slots for macro financial markets
+    max_open_positions: int = 20
+    max_synthetic_open_positions: int = 17  # Reserve all 3 slots for macro financial markets
+    max_jump_open_positions: int = 3  # Cap bidirectional gap-risk Jump indices
     max_correlated_usd_positions: int = 2
     min_confidence_threshold: float = 0.53  # Minimum calibrated win probability
     max_spread_to_sl_ratio: float = 0.12  # Skip entry if live spread > 12% of SL distance

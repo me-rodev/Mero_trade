@@ -160,38 +160,57 @@ def test_higher_timeframe_financial_instruments() -> None:
 
 
 def test_five_simultaneous_positions_and_per_order_queue() -> None:
-    assert RiskConfig().max_open_positions == 5
+    cfg = RiskConfig()
+    assert cfg.max_open_positions == 20
+    assert cfg.max_synthetic_open_positions == 17
+    assert cfg.max_jump_open_positions == 3
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_path = Path(tmpdir)
         state = AccountState(starting_balance=10000.0, current_equity=10000.0, peak_equity=10000.0, daily_start_equity=10000.0)
         rm = RiskManager()
-        adapter = MT5BrokerAdapter(bridge_dir=tmp_path, account_state=state, allow_live_trading=False)
+        adapter = MT5BrokerAdapter(bridge_dir=tmp_path, account_state=state, allow_live_trading=False, risk_manager=rm)
 
-        five_signals = [
-            TradeSignal("stpRNG", 1, 8500.0, 8490.0, 8520.0, 0.58, "AI_H1"),
-            TradeSignal("BOOM500", 1, 4500.0, 4480.0, 4540.0, 0.57, "S5_H1"),
-            TradeSignal("CRASH500", -1, 4500.0, 4520.0, 4460.0, 0.56, "S4_H1"),
-            TradeSignal("EURUSD", 1, 1.0850, 1.0825, 1.0900, 0.58, "S1_H1"),
-            TradeSignal("XAUUSD", 1, 2650.0, 2635.0, 2680.0, 0.59, "S1_H1"),
+        # Open 20 distinct positions (3 Financial + 17 non-Jump Synthetics) in STANDARD tier ($18 each = $360 < $400 heat)
+        twenty_signals = [
+            TradeSignal("EURUSD", 1, 1.0850, 1.0825, 1.0900, 0.58, "S1_H1", conviction_tier="STANDARD"),
+            TradeSignal("XAUUSD", 1, 2650.0, 2635.0, 2680.0, 0.59, "S1_H1", conviction_tier="STANDARD"),
+            TradeSignal("US100", -1, 18500.0, 18600.0, 18300.0, 0.58, "S1_H1", conviction_tier="STANDARD"),
+            TradeSignal("R_10", 1, 6500.0, 6480.0, 6540.0, 0.56, "S5_H1", conviction_tier="STANDARD"),
+            TradeSignal("1HZ10V", 1, 9500.0, 9480.0, 9540.0, 0.56, "S5_H1", conviction_tier="STANDARD"),
+            TradeSignal("R_25", -1, 2200.0, 2215.0, 2170.0, 0.56, "S5_H1", conviction_tier="STANDARD"),
+            TradeSignal("1HZ25V", -1, 18000.0, 18100.0, 17800.0, 0.56, "S5_H1", conviction_tier="STANDARD"),
+            TradeSignal("R_50", 1, 180.0, 178.0, 184.0, 0.56, "S5_H1", conviction_tier="STANDARD"),
+            TradeSignal("1HZ50V", 1, 25000.0, 24800.0, 25400.0, 0.56, "S5_H1", conviction_tier="STANDARD"),
+            TradeSignal("R_75", -1, 43500.0, 44000.0, 42500.0, 0.56, "S5_H1", conviction_tier="STANDARD"),
+            TradeSignal("1HZ75V", -1, 3300.0, 3340.0, 3220.0, 0.56, "S5_H1", conviction_tier="STANDARD"),
+            TradeSignal("R_100", 1, 1800.0, 1780.0, 1840.0, 0.56, "S5_H1", conviction_tier="STANDARD"),
+            TradeSignal("1HZ100V", 1, 900.0, 890.0, 920.0, 0.56, "S5_H1", conviction_tier="STANDARD"),
+            TradeSignal("BOOM300N", 1, 500.0, 490.0, 520.0, 0.57, "S5_H1", conviction_tier="STANDARD"),
+            TradeSignal("CRASH300N", -1, 500.0, 510.0, 480.0, 0.57, "S4_H1", conviction_tier="STANDARD"),
+            TradeSignal("BOOM500", 1, 4500.0, 4480.0, 4540.0, 0.57, "S5_H1", conviction_tier="STANDARD"),
+            TradeSignal("CRASH500", -1, 4500.0, 4520.0, 4460.0, 0.56, "S4_H1", conviction_tier="STANDARD"),
+            TradeSignal("BOOM1000", 1, 5000.0, 4970.0, 5060.0, 0.56, "S5_H1", conviction_tier="STANDARD"),
+            TradeSignal("CRASH1000", -1, 5000.0, 5030.0, 4940.0, 0.56, "S4_H1", conviction_tier="STANDARD"),
+            TradeSignal("stpRNG", 1, 8500.0, 8490.0, 8520.0, 0.58, "S4_H1", conviction_tier="STANDARD"),
         ]
         order_ids = []
-        for s in five_signals:
+        for s in twenty_signals:
             dec = rm.evaluate_signal(s, state, mode=ExecutionMode.FULL_AUTO)
-            assert dec.approved is True
+            assert dec.approved is True, f"Rejected unexpectedly on {s.symbol}: {dec.reason}"
             rec = adapter.dispatch_decision(dec)
             assert rec["status"] == "ORDER_SENT_TO_MT5_DEMO"
             order_ids.append(rec["order_id"])
 
-        assert len(state.open_positions) == 5
+        assert len(state.open_positions) == 20
         queued_files = list((tmp_path / "inbox").glob("MERO-*.csv"))
-        assert len(queued_files) == 5
+        assert len(queued_files) == 20
         for oid in order_ids:
             assert (tmp_path / "inbox" / f"{oid}.csv").exists()
 
-        sixth_sig = TradeSignal("R_100", 1, 1800.0, 1780.0, 1840.0, 0.60, "S5_H1")
-        sixth_dec = rm.evaluate_signal(sixth_sig, state, mode=ExecutionMode.FULL_AUTO)
-        assert sixth_dec.approved is False
-        assert "Max open positions reached (5/5)" in sixth_dec.reason
+        twenty_first = TradeSignal("JD10", 1, 3800.0, 3760.0, 3880.0, 0.60, "S1_H1", conviction_tier="STANDARD")
+        blocked_21 = rm.evaluate_signal(twenty_first, state, mode=ExecutionMode.FULL_AUTO)
+        assert blocked_21.approved is False
+        assert "Max open positions reached (20/20)" in blocked_21.reason
 
 
 def test_mt5_account_and_open_position_sync() -> None:
@@ -256,8 +275,8 @@ def test_kill_switch_safety_and_blocked_spam_suppression() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_path = Path(tmpdir)
         state = AccountState(starting_balance=10000.0, current_equity=10000.0, peak_equity=10000.0, daily_start_equity=10000.0)
-        rm = RiskManager()
-        adapter = MT5BrokerAdapter(bridge_dir=tmp_path, account_state=state, allow_live_trading=False)
+        rm = RiskManager(RiskConfig(max_open_positions=5, max_synthetic_open_positions=3))
+        adapter = MT5BrokerAdapter(bridge_dir=tmp_path, account_state=state, allow_live_trading=False, risk_manager=rm)
         bot = TelegramSignalBot(adapter=adapter, outbox_path=tmp_path / "telegram_outbox.json")
         scanner = LiveH1Scanner(bridge_dir=tmp_path)
 
@@ -506,14 +525,14 @@ def test_live_spread_guard_tick_sizing_correlation_heat_and_counter_spike() -> N
     spread_blk = rm.evaluate_signal(eu_sig, state, live_spec=wide_spec)
     assert spread_blk.approved is False and "Spread spike guard" in spread_blk.reason
 
-    # 3. Live broker tick-value & conviction tier sizing
+    # 3. Live broker tick-value & conviction tier sizing (0.30% A+ / 0.18% Standard)
     tight_spec = LiveSymbolSpec("EURUSD", 1.0900, 1.0901, 0.0001, 0.00001, 1.0, 0.00001, 100000.0, 0.01, 0.01, 50.0)
     ok_a = rm.evaluate_signal(eu_sig, state, live_spec=tight_spec)
-    assert ok_a.approved is True and ok_a.risk_amount_currency == 50.0 and ok_a.position_size_units == 0.2
+    assert ok_a.approved is True and ok_a.risk_amount_currency == 30.0 and ok_a.position_size_units == 0.12
 
     std_sig = TradeSignal("EURUSD", 1, 1.0900, 1.0875, 1.0950, 0.55, "S1_H1", conviction_tier="STANDARD")
     ok_std = rm.evaluate_signal(std_sig, state, live_spec=tight_spec)
-    assert ok_std.approved is True and ok_std.risk_amount_currency == 25.0 and ok_std.position_size_units == 0.1
+    assert ok_std.approved is True and ok_std.risk_amount_currency == 18.0 and ok_std.position_size_units == 0.07
 
     # 4. USD correlation cap (max 2 same-direction across EURUSD, XAUUSD, US100)
     state.open_positions["EURUSD"] = eu_sig
@@ -521,9 +540,9 @@ def test_live_spread_guard_tick_sizing_correlation_heat_and_counter_spike() -> N
     nas_buy = rm.evaluate_signal(TradeSignal("US100", 1, 18600.0, 18500.0, 18800.0, 0.60, "S1_H1"), state)
     assert nas_buy.approved is False and "USD correlation cap" in nas_buy.reason
 
-    # 5. Portfolio heat cap ($245 used vs $250 max -> <$10 remaining blocks trade)
+    # 5. Portfolio heat cap ($395 used vs $400 max -> <$10 remaining blocks trade)
     state.open_positions.pop("XAUUSD")
-    state.open_risk_by_symbol["EURUSD"] = 245.0
+    state.open_risk_by_symbol["EURUSD"] = 395.0
     heat_blk = rm.evaluate_signal(TradeSignal("stpRNG", 1, 7350.0, 7340.0, 7370.0, 0.60, "S4_H1"), state)
     assert heat_blk.approved is False and "Portfolio heat cap" in heat_blk.reason
 
@@ -532,7 +551,7 @@ def test_approval_time_risk_revalidation_ttl_drift_and_persisted_risk_state() ->
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_path = Path(tmpdir)
         state = AccountState(starting_balance=10000.0, current_equity=10000.0, peak_equity=10000.0, daily_start_equity=10000.0)
-        rm = RiskManager()
+        rm = RiskManager(RiskConfig(max_open_positions=5, max_synthetic_open_positions=3))
         adapter = MT5BrokerAdapter(bridge_dir=tmp_path, account_state=state, allow_live_trading=False, risk_manager=rm)
 
         # 1. Queue pending XAUUSD order, then fill 5 slots -> approval must reject instead of opening a 6th position
@@ -613,13 +632,26 @@ def test_expanded_25_symbol_portfolio_counter_spike_and_synthetic_cap() -> None:
     assert rm.evaluate_signal(TradeSignal("BOOM300N", 1, 5000.0, 4970.0, 5060.0, 0.60, "S5_H1"), state).approved is True
     assert rm.evaluate_signal(TradeSignal("JD75", 1, 4000.0, 3950.0, 4100.0, 0.60, "S1_H1"), state).approved is True
 
-    # Max synthetic open positions cap (3/3 blocks 4th synthetic while preserving financial slot)
-    state.open_positions["R_100"] = TradeSignal("R_100", 1, 400.0, 390.0, 420.0, 0.58, "S5_H1")
+    # Jump-index family cap (max 3/3 Jump indices blocks 4th Jump while allowing Volatility & EURUSD)
+    state.open_positions["JD10"] = TradeSignal("JD10", 1, 3800.0, 3760.0, 3880.0, 0.58, "S1_H1")
+    state.open_positions["JD25"] = TradeSignal("JD25", -1, 3900.0, 3940.0, 3820.0, 0.58, "S1_H1")
     state.open_positions["JD50"] = TradeSignal("JD50", -1, 4000.0, 4050.0, 3900.0, 0.58, "S1_H1")
-    state.open_positions["BOOM1000"] = TradeSignal("BOOM1000", 1, 5000.0, 4970.0, 5060.0, 0.58, "S5_H1")
 
-    fourth_syn = rm.evaluate_signal(TradeSignal("R_75", 1, 43500.0, 43000.0, 44500.0, 0.60, "S5_H1"), state)
-    assert fourth_syn.approved is False and "Max synthetic positions reached" in fourth_syn.reason
+    fourth_jump = rm.evaluate_signal(TradeSignal("JD75", 1, 2750.0, 2680.0, 2890.0, 0.60, "S1_H1"), state)
+    assert fourth_jump.approved is False and "Max Jump-index positions reached" in fourth_jump.reason
+    assert rm.evaluate_signal(TradeSignal("R_75", 1, 43500.0, 43000.0, 44500.0, 0.60, "S5_H1"), state).approved is True
+
+    # Max synthetic open positions cap (17/17 blocks 18th synthetic while reserving financial slot)
+    extra_syns = (
+        "R_10", "1HZ10V", "R_25", "1HZ25V", "R_50", "1HZ50V", "R_75", "1HZ75V",
+        "R_100", "1HZ100V", "BOOM300N", "CRASH300N", "BOOM500", "CRASH500",
+    )
+    for idx_s, s_sym in enumerate(extra_syns):
+        state.open_positions[s_sym] = TradeSignal(s_sym, 1 if "CRASH" not in s_sym else -1, 100.0, 95.0, 110.0, 0.58, "S5_H1")
+    assert len(state.open_positions) == 17
+
+    eighteenth_syn = rm.evaluate_signal(TradeSignal("stpRNG", 1, 7400.0, 7380.0, 7440.0, 0.60, "S4_H1"), state)
+    assert eighteenth_syn.approved is False and "Max synthetic positions reached" in eighteenth_syn.reason
 
     eu_ok = rm.evaluate_signal(TradeSignal("EURUSD", 1, 1.0900, 1.0875, 1.0950, 0.60, "S1_H1"), state)
     assert eu_ok.approved is True
