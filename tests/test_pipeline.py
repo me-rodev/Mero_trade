@@ -608,10 +608,14 @@ def test_approval_time_risk_revalidation_ttl_drift_and_persisted_risk_state() ->
 
 
 def test_expanded_25_symbol_portfolio_counter_spike_and_synthetic_cap() -> None:
-    assert len(DEFAULT_LIVE_PORTFOLIO) == 25
+    assert len(ALL_INSTRUMENTS) == 25
+    assert len(DEFAULT_LIVE_PORTFOLIO) == 15
     assert all(sym in ALL_INSTRUMENTS for sym in DEFAULT_LIVE_PORTFOLIO)
-    for req in ("XAUUSD", "EURUSD", "US100", "R_75", "1HZ75V", "BOOM300N", "CRASH300N", "BOOM1000", "CRASH1000", "JD10", "JD100", "1HZ10V", "R_50", "1HZ100V"):
+    for req in ("XAUUSD", "EURUSD", "US100", "R_10", "1HZ10V", "R_50", "R_75", "1HZ75V", "R_100", "1HZ100V", "BOOM500", "BOOM1000"):
         assert req in DEFAULT_LIVE_PORTFOLIO
+    for pruned in ("BOOM300N", "CRASH300N", "CRASH500", "CRASH1000", "stpRNG", "JD10", "JD25", "JD50", "JD75", "JD100"):
+        assert pruned not in DEFAULT_LIVE_PORTFOLIO
+        assert pruned in ALL_INSTRUMENTS
 
     for sym in ("JD75", "BOOM300N", "CRASH1000", "R_10", "1HZ50V"):
         df_c, _ = generate_higher_timeframe_data(ALL_INSTRUMENTS[sym], timeframe="H1", n_candles=80, seed=9)
@@ -813,7 +817,7 @@ def test_scanner_warm_cache_speed_and_chunked_telegram_scan() -> None:
         for i, sym in enumerate(DEFAULT_LIVE_PORTFOLIO)
     ]
     summary_html = format_scan_summary_html(fake_cands)
-    assert "Macro Financial" in summary_html and "Jump Indices" in summary_html
+    assert "Macro Financial" in summary_html and "Volatility Indices" in summary_html and "Boom" in summary_html
     for sym in DEFAULT_LIVE_PORTFOLIO:
         assert f"/signal_{sym}" in summary_html
 
@@ -897,6 +901,86 @@ def test_mt5_offline_heartbeat_guard_stale_inbox_and_live_data_check() -> None:
         assert refused["adapter_status"] == "BLOCKED_NON_LIVE_DATA"
 
 
+def test_v313_r75_sizing_guard_jd100_positive_tp_and_us100_session() -> None:
+    rm = RiskManager()
+    state = AccountState(starting_balance=10000.0, current_equity=10000.0, peak_equity=10000.0, daily_start_equity=10000.0)
+
+    # 1. R_75 Deriv tick_value/contract_size anomaly (0.00010 / 0.01 = 0.01 vs contract_size=1.0)
+    r75_spec = LiveSymbolSpec("R_75", 42409.62, 42425.40, 15.78, 0.01, 0.00010, 0.01, 1.0, 0.01, 0.001, 15.0)
+    r75_sig = TradeSignal("R_75", -1, 42409.62, 43309.62, 40609.62, 0.60, "S5_H1", conviction_tier="A_PLUS")
+    r75_dec = rm.evaluate_signal(r75_sig, state, live_spec=r75_spec)
+    assert r75_dec.approved is True
+    assert r75_dec.risk_amount_currency == 30.0
+    assert r75_dec.position_size_units == 0.033
+
+    # 2. Non-positive TP/SL rejection
+    bad_tp = rm.evaluate_signal(TradeSignal("JD100", -1, 35.0, 60.0, -15.0, 0.60, "S1_H1"), state)
+    assert bad_tp.approved is False and "non-positive" in bad_tp.reason
+
+    # 3. Minimum-lot effective risk cap on small equity
+    small_state = AccountState(starting_balance=500.0, current_equity=500.0, peak_equity=500.0, daily_start_equity=500.0)
+    xau_spec = LiveSymbolSpec("XAUUSD", 3647.64, 3647.80, 0.16, 0.01, 1.0, 0.01, 100.0, 0.01, 0.01, 10.0)
+    too_risky = rm.evaluate_signal(TradeSignal("XAUUSD", -1, 3647.64, 3677.64, 3587.64, 0.60, "S1_H1"), small_state, live_spec=xau_spec)
+    assert too_risky.approved is False and "exceeds max cap" in too_risky.reason
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir)
+        # 4. JD100 live-spread positive TP guard even with low ~33.0 price
+        n_bars = 260
+        bar_end_19 = 1795633200  # 2026-11-25 19:00:00 UTC
+        epochs = [bar_end_19 - (n_bars - 1 - i) * 3600 for i in range(n_bars)]
+        jd_closes = np.linspace(38.0, 33.0, n_bars)
+        pd.DataFrame(
+            {
+                "epoch": epochs,
+                "open": jd_closes + 0.08,
+                "high": jd_closes + 0.25,
+                "low": jd_closes - 0.25,
+                "close": jd_closes,
+                "tick_volume": np.full(n_bars, 400),
+            }
+        ).to_csv(tmp_path / "JD100_H1_candles.csv", index=False)
+
+        with open(tmp_path / "symbol_specs.csv", "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["canonical_symbol", "broker_symbol", "bid", "ask", "spread_points", "point", "digits", "tick_value", "tick_size", "contract_size", "min_lot", "lot_step", "max_lot"])
+            w.writerow(["JD100", "Jump 100 Index", "32.88", "32.94", "0.06", "0.01", "2", "0.01", "0.01", "1.0", "0.10", "0.01", "61.0"])
+
+        # 5. US100 active in NY afternoon (19:00 UTC) while EURUSD is OUTSIDE_ACTIVE_SESSION
+        nas_closes = np.linspace(26900.0, 27400.0, n_bars)
+        pd.DataFrame(
+            {
+                "epoch": epochs,
+                "open": nas_closes - 15.0,
+                "high": nas_closes + 40.0,
+                "low": nas_closes - 40.0,
+                "close": nas_closes,
+                "tick_volume": np.full(n_bars, 15000),
+            }
+        ).to_csv(tmp_path / "US100_H1_candles.csv", index=False)
+
+        eu_closes = np.linspace(1.1000, 1.0900, n_bars)
+        pd.DataFrame(
+            {
+                "epoch": epochs,
+                "open": eu_closes + 0.0003,
+                "high": eu_closes + 0.0008,
+                "low": eu_closes - 0.0008,
+                "close": eu_closes,
+                "tick_volume": np.full(n_bars, 500),
+            }
+        ).to_csv(tmp_path / "EURUSD_H1_candles.csv", index=False)
+
+        scanner = LiveH1Scanner(bridge_dir=tmp_path)
+        jd_cand = scanner.analyze_symbol("JD100", force_directional=True)
+        assert jd_cand.stop_loss > 0.0 and jd_cand.take_profit > 0.0
+
+        eu_cand = scanner.analyze_symbol("EURUSD", force_directional=False, enable_session_filter=True)
+        us_cand = scanner.analyze_symbol("US100", force_directional=False, enable_session_filter=True)
+        assert eu_cand.strategy_id == "OUTSIDE_ACTIVE_SESSION"
+        assert us_cand.strategy_id != "OUTSIDE_ACTIVE_SESSION"
+
+
 if __name__ == "__main__":
     test_data_validation_and_cleaning()
     test_randomness_audit_on_synthetic_martingale()
@@ -920,4 +1004,5 @@ if __name__ == "__main__":
     test_macro_news_headline_sentiment_veto_and_briefing()
     test_scanner_warm_cache_speed_and_chunked_telegram_scan()
     test_mt5_offline_heartbeat_guard_stale_inbox_and_live_data_check()
-    print("ALL 22 UNIT TEST SUITES PASSED.")
+    test_v313_r75_sizing_guard_jd100_positive_tp_and_us100_session()
+    print("ALL 23 UNIT TEST SUITES PASSED.")

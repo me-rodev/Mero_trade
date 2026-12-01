@@ -222,6 +222,12 @@ class RiskManager:
             return self._reject(mode, signal, "REJECTED: Long signal must have stop_loss < entry_price.")
         if signal.direction == -1 and signal.stop_loss <= signal.entry_price:
             return self._reject(mode, signal, "REJECTED: Short signal must have stop_loss > entry_price.")
+        if signal.stop_loss <= 0.0 or signal.take_profit <= 0.0:
+            return self._reject(mode, signal, "REJECTED: Invalid non-positive stop_loss or take_profit price.")
+        if signal.direction == 1 and signal.take_profit <= signal.entry_price:
+            return self._reject(mode, signal, "REJECTED: Long signal must have take_profit > entry_price.")
+        if signal.direction == -1 and signal.take_profit >= signal.entry_price:
+            return self._reject(mode, signal, "REJECTED: Short signal must have take_profit < entry_price.")
 
         if live_spec is not None and live_spec.spread_points > 0.0:
             spread_ratio = live_spec.spread_points / stop_dist
@@ -257,18 +263,38 @@ class RiskManager:
 
         # 10. Lot sizing using live MT5 tick value when available, else static config spec
         spec = ALL_INSTRUMENTS.get(signal.symbol)
+        value_per_point = 1.0
         if live_spec is not None and live_spec.tick_value > 0.0 and live_spec.tick_size > 0.0:
-            value_per_point = live_spec.tick_value / live_spec.tick_size
+            derived_vpp = live_spec.tick_value / live_spec.tick_size
+            expected_vpp = (
+                live_spec.contract_size
+                if live_spec.contract_size > 0.0
+                else (spec.contract_size if spec is not None else 0.0)
+            )
+            if expected_vpp > 0.0 and derived_vpp < (expected_vpp * 0.5):
+                value_per_point = expected_vpp
+            else:
+                value_per_point = derived_vpp
             raw_lots = risk_amount / max(stop_dist * value_per_point, 1e-12)
             step = max(live_spec.lot_step, 1e-4)
             stepped_lots = math.floor((raw_lots / step) + 1e-9) * step
             units = round(min(live_spec.max_lot, max(live_spec.min_lot, stepped_lots)), 4)
         elif spec is not None:
-            raw_lots = risk_amount / max(stop_dist * spec.contract_size, 1e-12)
+            value_per_point = spec.contract_size
+            raw_lots = risk_amount / max(stop_dist * value_per_point, 1e-12)
             stepped_lots = math.floor((raw_lots / spec.lot_step) + 1e-9) * spec.lot_step
             units = round(min(spec.max_lot, max(spec.min_lot, stepped_lots)), 4)
         else:
             units = round(risk_amount / stop_dist, 4)
+
+        effective_risk = round(units * stop_dist * value_per_point, 2)
+        max_allowed_risk = round(max(state.current_equity * self.config.max_risk_per_trade_pct, risk_amount * 2.0), 2)
+        if state.current_equity > 0.0 and effective_risk > max_allowed_risk:
+            return self._reject(
+                mode,
+                signal,
+                f"REJECTED: Minimum lot effective SL risk (${effective_risk:.2f}) exceeds max cap (${max_allowed_risk:.2f}).",
+            )
 
         return OrderDecision(
             approved=True,

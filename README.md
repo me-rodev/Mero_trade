@@ -1,26 +1,26 @@
 # Mero Trade
 
-Quantitative market research, walk-forward AI signal engine, interactive Telegram bot, and risk-managed Deriv MT5 execution platform covering **25 instruments**:
-- **Deriv Synthetic Indices (`22` pairs, `H1` / `H4` / `M1`)**: Volatility `10 / 25 / 50 / 75 / 100` (`R_*` & `1HZ*V`), `BOOM300N/500/1000`, `CRASH300N/500/1000`, Step (`stpRNG`), and Jump `10/25/50/75/100` (`JD10..JD100`)
-- **Macro Financial & Commodity Markets (`3` pairs, `H1` / `H4`)**: Gold (`XAUUSD`), Euro/USD (`EURUSD`), and Nasdaq 100 (`US100`)
+Quantitative market research, walk-forward AI signal engine, interactive Telegram bot, and risk-managed Deriv MT5 execution platform supporting **25 instrument specs** with an active **15-market live watchlist**:
+- **Deriv Synthetic Indices (`12` active in `DEFAULT_LIVE_PORTFOLIO`, `22` supported specs)**: Volatility `10 / 25 / 50 / 75 / 100` (`R_*` & `1HZ*V`), `BOOM500`, and `BOOM1000` (with Jump, Crash, `BOOM300N`, and `stpRNG` specs retained for historical/manual compatibility)
+- **Macro Financial & Commodity Markets (`3` pairs, `H1` / `H4`)**: Gold (`XAUUSD`), Euro/USD (`EURUSD`), and US Tech 100 / Nasdaq 100 (`US100`)
 
-## Architecture (v3.12)
+## Architecture (v3.1.3)
 
-- `src/mero_trade/config.py`: 25 instrument specs (`DEFAULT_LIVE_PORTFOLIO`), `USD_CORRELATED_SYMBOLS`, `FINANCIAL_SESSION_HOURS_UTC`, `max_open_positions=20` (`max_synthetic_open_positions=17`, `max_jump_open_positions=3`), conviction-tiered risk sizing (`0.30%` A+ / `0.18%` Standard, `4.0%` max heat, `4.5%` daily cap), all-Boom/Crash counter-spike guard, and macro news blackout rules.
+- `src/mero_trade/config.py`: 25 supported specs (`ALL_INSTRUMENTS`), focused 15-market `DEFAULT_LIVE_PORTFOLIO`, `USD_CORRELATED_SYMBOLS`, `FINANCIAL_SESSION_HOURS_UTC` (`07:00–17:00 UTC`), `US100_SESSION_HOURS_UTC` (`12:00–20:00 UTC`), `max_open_positions=20` (`max_synthetic_open_positions=17`, `max_jump_open_positions=3`), conviction-tiered risk sizing (`0.30%` A+ / `0.18%` Standard, `4.0%` max heat, `4.5%` daily cap), all-Boom/Crash counter-spike guard, and macro news blackout rules.
 - `scripts/MeroTradeBridgeEA.mq5` (v3.12) & `src/mero_trade/data/mt5_client.py`: Zero-password Deriv MT5 Desktop Bridge featuring:
   - Bar-change H1/H4 refresh across all 25 symbols (>90% lower disk I/O), live `symbol_specs.csv`, and `closed_trades.csv` 60-day history export
   - **Native Economic Calendar Export**: `economic_calendar.csv` via MQL5 `CalendarValueHistory()` for USD/EUR/GBP/JPY High/Medium releases
   - **Active MT5 Trade Management**: automatic `+1.0R` breakeven move, `+1.3R` trailing stop, `36`-bar weekend-immune stalled time-stop, 3-minute stale inbox expiry, and optional Friday weekend-flatten toggle
 - `src/mero_trade/data/news_client.py`: **2-Layer Macro News & Economic Calendar Engine** enforcing `-45m / +30m` High-Impact release blackout windows (MT5 calendar + Faireconomy web fallback) and deterministic RSS macro headline sentiment scoring strictly on financial markets (`XAUUSD`, `EURUSD`, `US100`).
-- `src/mero_trade/ml/live_scanner.py` & `pipeline.py`: Multi-timeframe **`H4 + H1` fast-cached scanner** with tail-byte epoch skip, staggered retrains, `26` causal features, validation-calibrated **Triple-Barrier** ensembles (`PlattCalibrator`), and a hard `ROC-AUC >= 0.54` admission gate.
-- `src/mero_trade/execution/feedback.py`, `risk.py` & `mt5_adapter.py`: Closed-trade attribution, auto-cooldown after 2 consecutive losses, persisted `risk_state.json`, live spread spike & USD correlation caps, `45m` TTL + `0.5x ATR` drift validation on approval.
+- `src/mero_trade/ml/live_scanner.py` & `pipeline.py`: Multi-timeframe **`H4 + H1` fast-cached scanner** with tail-byte epoch skip, live `symbol_specs.csv` spread-aware SL/positive-TP guards, `US100` NY session coverage (`12:00–20:00 UTC`), staggered retrains, `26` causal features, validation-calibrated **Triple-Barrier** ensembles (`PlattCalibrator`), and a hard `ROC-AUC >= 0.54` admission gate.
+- `src/mero_trade/execution/feedback.py`, `risk.py` & `mt5_adapter.py`: Closed-trade attribution, auto-cooldown after 2 consecutive losses, persisted `risk_state.json`, Deriv `tick_value`/`contract_size` (`R_75`) lot-sizing sanity guard + minimum-lot effective risk cap, non-positive SL/TP validation, live spread spike & USD correlation caps, `45m` TTL + `0.5x ATR` drift validation on approval.
 - `src/mero_trade/backtest/engine.py`: Execution-matched bar-by-bar SL/TP/BE/trailing simulator alongside cost-aware strategy validation.
-- `src/mero_trade/notifications/telegram_bot.py` & `telegram_setup.py`: Interactive Telegram Signal Bot (`/scan` chunked across 4 asset groups, `/news`, `/signal`, `/status`, `/performance`, `/reset_cooldown`, `/mode [semi|auto|signal]`, `/kill` 2-step confirmation, `/resume`, 15m pre-news trade alerts, and UTC daily digest).
+- `src/mero_trade/notifications/telegram_bot.py` & `telegram_setup.py`: Interactive Telegram Signal Bot (`/scan` chunked across active asset groups, `/news`, `/signal` with `NDAQ.OQ`/`US Tech 100` aliases, `/status`, `/performance`, `/reset_cooldown`, `/mode [semi|auto|signal]`, `/kill` 2-step confirmation, `/resume`, 15m pre-news trade alerts, and UTC daily digest).
 
 ## Quick Start
 
 ```powershell
-# 1. Run all 22 unit test suites
+# 1. Run all 23 unit test suites
 $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe tests\test_pipeline.py
 
 # 2. Run Higher-Timeframe (H1) Multi-Asset Audit + MT5 & Telegram Demo Verification

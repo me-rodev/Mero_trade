@@ -158,10 +158,10 @@ SYNTHETIC_INSTRUMENTS: Dict[str, InstrumentSpec] = {
         symbol="R_75",
         display_name="Volatility 75 Index",
         category="synthetic_continuous",
-        typical_spread_points=120.0,
+        typical_spread_points=20.0,
         pip_size=0.01,
         contract_size=1.0,
-        min_lot=0.001,
+        min_lot=0.01,
         lot_step=0.001,
         max_lot=50.0,
         mt5_aliases=("Volatility 75 Index", "R_75"),
@@ -368,10 +368,10 @@ SYNTHETIC_INSTRUMENTS: Dict[str, InstrumentSpec] = {
         symbol="JD100",
         display_name="Jump 100 Index",
         category="synthetic_jump",
-        typical_spread_points=5.00,
+        typical_spread_points=0.10,
         pip_size=0.01,
         contract_size=1.0,
-        min_lot=0.01,
+        min_lot=0.10,
         lot_step=0.01,
         max_lot=50.0,
         mt5_aliases=("Jump 100 Index", "JD100"),
@@ -415,7 +415,7 @@ FINANCIAL_INSTRUMENTS: Dict[str, InstrumentSpec] = {
     ),
     "US100": InstrumentSpec(
         symbol="US100",
-        display_name="Nasdaq 100 Tech Index (US100)",
+        display_name="US Tech 100 / Nasdaq 100 (US100)",
         category="equity_index",
         typical_spread_points=1.50,
         pip_size=0.01,
@@ -453,22 +453,13 @@ DEFAULT_LIVE_PORTFOLIO: Tuple[str, ...] = (
     "1HZ75V",
     "R_100",
     "1HZ100V",
-    "BOOM300N",
-    "CRASH300N",
     "BOOM500",
-    "CRASH500",
     "BOOM1000",
-    "CRASH1000",
-    "stpRNG",
-    "JD10",
-    "JD25",
-    "JD50",
-    "JD75",
-    "JD100",
 )
 
 USD_CORRELATED_SYMBOLS: Tuple[str, ...] = ("EURUSD", "XAUUSD", "US100")
 FINANCIAL_SESSION_HOURS_UTC: Tuple[int, int] = (7, 17)
+US100_SESSION_HOURS_UTC: Tuple[int, int] = (12, 20)
 MT5_NASDAQ_ALIASES: Tuple[str, ...] = ("US100", "USTEC", "NAS100", "US Tech 100", "NDX")
 
 

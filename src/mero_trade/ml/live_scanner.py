@@ -1,5 +1,6 @@
 """Automated Multi-Timeframe (H4+H1) Walk-Forward Triple-Barrier AI, Fast Cache & Macro News Scanner."""
 
+import csv
 from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ from mero_trade.config import (
     MT5_BRIDGE_DIR,
     RAW_DATA_DIR,
     RiskConfig,
+    US100_SESSION_HOURS_UTC,
 )
 from mero_trade.data.deriv_client import validate_and_clean_candles
 from mero_trade.data.mt5_client import generate_higher_timeframe_data, get_mt5_common_files_dir
@@ -228,7 +230,38 @@ class LiveH1Scanner:
         )
         self._model_cache: Dict[str, Dict[str, Any]] = {}
         self._analysis_cache: Dict[Tuple[str, bool, bool], Dict[str, Any]] = {}
+        self._live_spreads_cache: Dict[str, Tuple[int, Dict[str, float]]] = {}
         self.last_emitted_bar_epoch: Dict[str, int] = {}
+
+    def _get_live_spread(self, symbol: str, source_dir: Optional[Path]) -> Optional[float]:
+        """Read cached live MT5 spread_points from symbol_specs.csv if present in source_dir."""
+        if source_dir is None:
+            return None
+        specs_file = source_dir / "symbol_specs.csv"
+        try:
+            if not specs_file.exists():
+                return None
+            mtime_ns = int(specs_file.stat().st_mtime_ns)
+            cache_key = str(specs_file)
+            cached = self._live_spreads_cache.get(cache_key)
+            if cached is not None and cached[0] == mtime_ns:
+                return cached[1].get(symbol)
+            spreads: Dict[str, float] = {}
+            with open(specs_file, "r", newline="", encoding="utf-8") as f:
+                for row in csv.DictReader(f):
+                    canon = str(row.get("canonical_symbol", "")).strip()
+                    if not canon:
+                        continue
+                    try:
+                        val = float(row.get("spread_points", 0.0) or 0.0)
+                    except ValueError:
+                        continue
+                    if val > 0.0:
+                        spreads[canon] = val
+            self._live_spreads_cache[cache_key] = (mtime_ns, spreads)
+            return spreads.get(symbol)
+        except OSError:
+            return None
 
     def _candidate_dirs(self) -> List[Tuple[Path, str]]:
         dirs: List[Tuple[Path, str]] = []
@@ -576,7 +609,7 @@ class LiveH1Scanner:
         )
 
         bar_hour_utc = (bar_epoch // 3600) % 24
-        lo_hr, hi_hr = FINANCIAL_SESSION_HOURS_UTC
+        lo_hr, hi_hr = US100_SESSION_HOURS_UTC if symbol == "US100" else FINANCIAL_SESSION_HOURS_UTC
         in_session = spec.category.startswith("synthetic_") or (lo_hr <= bar_hour_utc <= hi_hr)
 
         if use_session and not in_session and not force_directional:
@@ -647,11 +680,16 @@ class LiveH1Scanner:
             confidence = round(max(0.53, own_tp_prob + 0.15), 4)
             notes = f"{notes} | Explicit forced directional mode."
 
+        live_spread = self._get_live_spread(symbol, source_dir)
+        effective_spread = live_spread if (live_spread is not None and live_spread > 0.0) else spec.typical_spread_points
         atr_val = float(row_closed.get("atr_14", 0.0) or 0.0)
         if np.isnan(atr_val) or atr_val <= 0.0:
-            atr_val = max(live_entry * 0.002, spec.typical_spread_points * 4.0)
+            atr_val = max(live_entry * 0.002, effective_spread * 4.0)
 
-        sl_dist = max(atr_val * 1.5, spec.typical_spread_points * 5.0)
+        sl_dist = max(atr_val * 1.5, effective_spread * 5.0)
+        # Cap SL distance to 30% of entry so 2R Take Profit on SELLs is always strictly positive
+        if live_entry > 0.0:
+            sl_dist = min(sl_dist, live_entry * 0.30)
         tp_dist = sl_dist * 2.0
         decimals = symbol_price_decimals(symbol)
 

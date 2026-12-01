@@ -190,14 +190,16 @@ def build_welcome_html(
 ) -> str:
     equity_str = f"${sync_info['equity']:,.2f}" if sync_info and sync_info.get("synced") else "Syncing with MT5..."
     open_cnt = sync_info.get("open_positions_count", 0) if sync_info else 0
+    syn_cnt = sum(1 for s in DEFAULT_LIVE_PORTFOLIO if ALL_INSTRUMENTS[s].category.startswith("synthetic_"))
+    fin_cnt = len(DEFAULT_LIVE_PORTFOLIO) - syn_cnt
     return (
-        f"<b>🤖 Mero Trade v3.12 AI &amp; MT5 Control (@{bot_username})</b>\n"
+        f"<b>🤖 Mero Trade v3.1.3 AI &amp; MT5 Control (@{bot_username})</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"✅ <b>Deriv MT5 Bridge:</b> <code>MeroTradeBridgeEA v3.12</code> (BE/Trailing + 36h Bar Stop + Calendar)\n"
         f"✅ <b>Engine:</b> <code>H4+H1 Confluence</code> | <code>Triple-Barrier AI</code> | <code>Macro News Guard</code>\n"
         f"✅ <b>Execution Mode:</b> <code>{mode.value}</code>\n"
         f"✅ <b>Demo Equity:</b> <code>{equity_str}</code> | <b>Open Slots:</b> <code>{open_cnt}/{max_positions}</code> (max 17 syn / 3 jump)\n"
-        f"✅ <b>Portfolio ({len(DEFAULT_LIVE_PORTFOLIO)} pairs):</b> <code>3 Financial + 22 Deriv Synthetics</code>\n"
+        f"✅ <b>Portfolio ({len(DEFAULT_LIVE_PORTFOLIO)} pairs):</b> <code>{fin_cnt} Financial + {syn_cnt} Deriv Synthetics</code>\n"
         f"✅ <b>Risk Guardrails:</b> <code>0.18%–0.30%</code>/trade | <code>4.0%</code> heat | <code>4.5%</code> daily | <code>10.0%</code> DD\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"<b>Commands:</b>\n"
@@ -303,7 +305,7 @@ def format_status_html(
     else:
         sync_badge = "Local State (waiting for EA v3.12 export)"
     return (
-        f"<b>📈 MERO TRADE v3.12 ACCOUNT STATUS</b>\n"
+        f"<b>📈 MERO TRADE v3.1.3 ACCOUNT STATUS</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"<b>Sync Source:</b> <code>{sync_badge}</code>\n"
         f"<b>Execution Mode:</b> <code>{mode.value}</code>\n"
@@ -687,6 +689,16 @@ def run_telegram_bot_service(
                         req_sym = "EURUSD"
                         if len(parts) > 1:
                             cand_str = parts[1].upper()
+                            symbol_aliases = {
+                                "NDAQ": "US100",
+                                "NDAQ.OQ": "US100",
+                                "NASDAQ": "US100",
+                                "USTEC": "US100",
+                                "NAS100": "US100",
+                                "NDX": "US100",
+                                "GOLD": "XAUUSD",
+                            }
+                            cand_str = symbol_aliases.get(cand_str, cand_str)
                             for known in ALL_INSTRUMENTS:
                                 if known.upper() == cand_str:
                                     req_sym = known
