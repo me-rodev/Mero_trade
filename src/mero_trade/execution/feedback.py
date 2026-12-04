@@ -1,4 +1,4 @@
-"""Closed-trade telemetry ingestion, per-strategy performance tracking, and automatic cooldown engine."""
+"""Closed-trade telemetry ingestion, version-attributed performance tracking, and automatic cooldown engine."""
 
 from dataclasses import asdict, dataclass
 import csv
@@ -6,6 +6,42 @@ import json
 from pathlib import Path
 import time
 from typing import Any, Dict, List, Optional, Tuple
+
+from mero_trade.config import APP_VERSION, infer_release_version
+
+
+def _version_sort_key(version: str, max_epoch: int = 0) -> Tuple[int, Tuple[int, ...], int]:
+    """Return a monotonic sort key placing newest releases first and legacy v2.x last."""
+    ver = str(version or "").strip()
+    if not ver or ver == "v2.x_legacy":
+        return (0, (0,), max_epoch)
+    head = ver.lstrip("vV").split("-", 1)[0]
+    nums: List[int] = []
+    for part in head.split("."):
+        digits = "".join(ch for ch in part if ch.isdigit())
+        if digits:
+            nums.append(int(digits))
+    if not nums:
+        return (1, (0,), max_epoch)
+    # Distinguish v3.1.0-v3.1.1 as slightly newer than plain v3.1.0 if both ever appear
+    patch_boost = 1 if "-" in ver else 0
+    return (1, tuple(nums) + (patch_boost,), max_epoch)
+
+
+def _compute_pf(gross_profit: float, gross_loss: float) -> float:
+    if gross_loss > 0.0:
+        return round(gross_profit / gross_loss, 2)
+    return 99.0 if gross_profit > 0.0 else 0.0
+
+
+def _accumulate_deal(bucket: Dict[str, Any], net_pnl: float, close_reason: str) -> None:
+    bucket["net_pnl"] = round(float(bucket.get("net_pnl", 0.0)) + net_pnl, 2)
+    if net_pnl > 0.0:
+        bucket["wins"] = int(bucket.get("wins", 0)) + 1
+        bucket["gross_profit"] = round(float(bucket.get("gross_profit", 0.0)) + net_pnl, 2)
+    elif net_pnl < 0.0 or close_reason.upper() == "SL":
+        bucket["losses"] = int(bucket.get("losses", 0)) + 1
+        bucket["gross_loss"] = round(float(bucket.get("gross_loss", 0.0)) + abs(net_pnl), 2)
 
 
 @dataclass
@@ -25,13 +61,14 @@ class ClosedTradeRecord:
     commission: float
     net_pnl: float
     close_reason: str
+    app_version: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 
 
 class TradeFeedbackEngine:
-    """Tracks live MT5 closed deals per (symbol, strategy) and enforces automatic loss cooldowns."""
+    """Tracks live MT5 closed deals per (symbol, strategy, version) and enforces automatic loss cooldowns."""
 
     def __init__(
         self,
@@ -66,6 +103,23 @@ class TradeFeedbackEngine:
             val = val.split(":", 1)[1].strip()
         return val
 
+    def _resolve_trade_version(
+        self,
+        order_id: str,
+        strategy_id: str,
+        close_epoch: int = 0,
+        existing_version: str = "",
+    ) -> str:
+        clean_id = self._clean_order_id(order_id)
+        reg = self.order_registry.get(clean_id, {})
+        explicit = str(existing_version or reg.get("app_version") or "").strip()
+        reg_ep = int(reg.get("registered_at", 0) or 0)
+        return infer_release_version(
+            registered_epoch=reg_ep,
+            strategy_id=strategy_id,
+            explicit_version=explicit,
+        )
+
     def _load_state(self) -> None:
         if self.registry_path.exists():
             try:
@@ -83,7 +137,16 @@ class TradeFeedbackEngine:
                     self._processed_set = set(self.processed_deals)
                     self.stats_by_pair = dict(data.get("stats_by_pair", {}))
                     self.cooldowns = dict(data.get("cooldowns", {}))
-                    self.recent_trades = list(data.get("recent_trades", []))
+                    raw_trades = list(data.get("recent_trades", []))
+                    for tr in raw_trades:
+                        if isinstance(tr, dict):
+                            tr["app_version"] = self._resolve_trade_version(
+                                order_id=str(tr.get("order_id", "")),
+                                strategy_id=str(tr.get("strategy_id", "")),
+                                close_epoch=int(tr.get("epoch", 0) or 0),
+                                existing_version=str(tr.get("app_version", "")),
+                            )
+                            self.recent_trades.append(tr)
             except (OSError, ValueError):
                 pass
 
@@ -102,7 +165,7 @@ class TradeFeedbackEngine:
                 "processed_deals": self.processed_deals[-1000:],
                 "stats_by_pair": self.stats_by_pair,
                 "cooldowns": self.cooldowns,
-                "recent_trades": self.recent_trades[-200:],
+                "recent_trades": self.recent_trades[-1000:],
                 "updated_epoch": int(time.time()),
             }
             self.state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -118,8 +181,9 @@ class TradeFeedbackEngine:
         entry_price: float,
         sl: float,
         tp: float,
+        app_version: Optional[str] = None,
     ) -> None:
-        """Persist order-to-strategy attribution so closed deals can update strategy stats."""
+        """Persist order-to-strategy and release-version attribution for future closed-deal reports."""
         clean_id = self._clean_order_id(order_id)
         if not clean_id:
             return
@@ -131,6 +195,7 @@ class TradeFeedbackEngine:
             "entry_price": float(entry_price),
             "sl": float(sl),
             "tp": float(tp),
+            "app_version": str(app_version or APP_VERSION),
             "registered_at": int(time.time()),
         }
         self._save_registry()
@@ -196,6 +261,7 @@ class TradeFeedbackEngine:
                     commission = float(row.get("commission", 0.0) or 0.0)
                     net_pnl = round(profit + swap + commission, 2)
                     close_reason = str(row.get("close_reason", "UNKNOWN")).strip().upper()
+                    app_ver = self._resolve_trade_version(order_id=order_id, strategy_id=strategy_id, close_epoch=epoch)
                     new_rows.append(
                         ClosedTradeRecord(
                             deal_ticket=ticket,
@@ -211,6 +277,7 @@ class TradeFeedbackEngine:
                             commission=commission,
                             net_pnl=net_pnl,
                             close_reason=close_reason,
+                            app_version=app_ver,
                         )
                     )
         except (OSError, ValueError):
@@ -253,7 +320,6 @@ class TradeFeedbackEngine:
                 st["gross_loss"] = round(float(st["gross_loss"]) + abs(rec.net_pnl), 2)
                 st["consecutive_losses"] = int(st["consecutive_losses"]) + 1
                 if st["consecutive_losses"] >= self.cooldown_consecutive_losses:
-                    # Only lock future entries when loss occurred within active cooldown window (not legacy backlog)
                     if rec.epoch <= 0 or (now - rec.epoch) <= window_sec:
                         until_ts = now + window_sec
                     else:
@@ -289,7 +355,7 @@ class TradeFeedbackEngine:
         gross_loss = round(sum(float(s.get("gross_loss", 0.0)) for s in self.stats_by_pair.values()), 2)
         net_pnl = round(sum(float(s.get("net_pnl", 0.0)) for s in self.stats_by_pair.values()), 2)
         win_rate = (total_wins / total_trades) if total_trades > 0 else 0.0
-        pf = (gross_profit / gross_loss) if gross_loss > 0 else (float("inf") if gross_profit > 0 else 0.0)
+        pf = _compute_pf(gross_profit, gross_loss)
         return {
             "total_trades": total_trades,
             "wins": total_wins,
@@ -298,25 +364,256 @@ class TradeFeedbackEngine:
             "gross_profit": gross_profit,
             "gross_loss": gross_loss,
             "net_pnl": net_pnl,
-            "profit_factor": round(pf, 2) if pf != float("inf") else 99.0,
+            "profit_factor": pf,
             "active_cooldowns": list(self.cooldowns.values()),
             "by_pair": sorted(self.stats_by_pair.values(), key=lambda x: float(x.get("net_pnl", 0.0)), reverse=True),
         }
 
-    def format_performance_html(self) -> str:
-        """Render concise Telegram HTML report of live closed-trade performance and cooldowns."""
+    def get_version_performance_summary(self) -> Dict[str, Any]:
+        """Aggregate closed-trade performance segmented by Mero Trade release version and optimal pairs."""
+        by_ver: Dict[str, Dict[str, Any]] = {}
+        symbol_versions: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        enriched_deals: List[Dict[str, Any]] = []
+
+        for raw in self.recent_trades:
+            if not isinstance(raw, dict):
+                continue
+            sym = str(raw.get("symbol", "")).strip()
+            if not sym:
+                continue
+            strat = str(raw.get("strategy_id", "MT5_LEGACY")).strip()
+            ep = int(raw.get("epoch", 0) or 0)
+            ver = self._resolve_trade_version(
+                order_id=str(raw.get("order_id", "")),
+                strategy_id=strat,
+                close_epoch=ep,
+                existing_version=str(raw.get("app_version", "")),
+            )
+            net_pnl = round(float(raw.get("net_pnl", 0.0) or 0.0), 2)
+            close_reason = str(raw.get("close_reason", "UNKNOWN")).strip().upper()
+
+            deal_copy = dict(raw)
+            deal_copy["app_version"] = ver
+            enriched_deals.append(deal_copy)
+
+            vb = by_ver.setdefault(
+                ver,
+                {
+                    "version": ver,
+                    "wins": 0,
+                    "losses": 0,
+                    "gross_profit": 0.0,
+                    "gross_loss": 0.0,
+                    "net_pnl": 0.0,
+                    "max_epoch": 0,
+                    "symbols": {},
+                    "pairs": {},
+                },
+            )
+            vb["max_epoch"] = max(int(vb["max_epoch"]), ep)
+            _accumulate_deal(vb, net_pnl, close_reason)
+
+            sb = vb["symbols"].setdefault(sym, {"symbol": sym, "wins": 0, "losses": 0, "gross_profit": 0.0, "gross_loss": 0.0, "net_pnl": 0.0})
+            _accumulate_deal(sb, net_pnl, close_reason)
+
+            pk = self._pair_key(sym, strat)
+            pb = vb["pairs"].setdefault(
+                pk,
+                {"symbol": sym, "strategy_id": strat, "wins": 0, "losses": 0, "gross_profit": 0.0, "gross_loss": 0.0, "net_pnl": 0.0},
+            )
+            _accumulate_deal(pb, net_pnl, close_reason)
+
+            sv = symbol_versions.setdefault(sym, {}).setdefault(
+                ver,
+                {"version": ver, "wins": 0, "losses": 0, "gross_profit": 0.0, "gross_loss": 0.0, "net_pnl": 0.0, "max_epoch": 0},
+            )
+            sv["max_epoch"] = max(int(sv["max_epoch"]), ep)
+            _accumulate_deal(sv, net_pnl, close_reason)
+
+        versions_list: List[Dict[str, Any]] = []
+        for ver, vb in sorted(
+            by_ver.items(),
+            key=lambda item: _version_sort_key(item[0], int(item[1]["max_epoch"])),
+            reverse=True,
+        ):
+            t_cnt = int(vb["wins"]) + int(vb["losses"])
+            by_symbol = []
+            for sb in sorted(vb["symbols"].values(), key=lambda x: float(x["net_pnl"]), reverse=True):
+                s_cnt = int(sb["wins"]) + int(sb["losses"])
+                by_symbol.append(
+                    {
+                        "symbol": sb["symbol"],
+                        "wins": int(sb["wins"]),
+                        "losses": int(sb["losses"]),
+                        "trades": s_cnt,
+                        "win_rate": round((int(sb["wins"]) / s_cnt) if s_cnt > 0 else 0.0, 4),
+                        "net_pnl": round(float(sb["net_pnl"]), 2),
+                    }
+                )
+            by_pair = []
+            for pb in sorted(vb["pairs"].values(), key=lambda x: float(x["net_pnl"]), reverse=True):
+                p_cnt = int(pb["wins"]) + int(pb["losses"])
+                by_pair.append(
+                    {
+                        "symbol": pb["symbol"],
+                        "strategy_id": pb["strategy_id"],
+                        "wins": int(pb["wins"]),
+                        "losses": int(pb["losses"]),
+                        "trades": p_cnt,
+                        "net_pnl": round(float(pb["net_pnl"]), 2),
+                    }
+                )
+            versions_list.append(
+                {
+                    "version": ver,
+                    "total_trades": t_cnt,
+                    "wins": int(vb["wins"]),
+                    "losses": int(vb["losses"]),
+                    "win_rate": round((int(vb["wins"]) / t_cnt) if t_cnt > 0 else 0.0, 4),
+                    "gross_profit": round(float(vb["gross_profit"]), 2),
+                    "gross_loss": round(float(vb["gross_loss"]), 2),
+                    "net_pnl": round(float(vb["net_pnl"]), 2),
+                    "profit_factor": _compute_pf(float(vb["gross_profit"]), float(vb["gross_loss"])),
+                    "by_symbol": by_symbol,
+                    "by_pair": by_pair,
+                }
+            )
+
+        optimal_by_symbol: List[Dict[str, Any]] = []
+        for sym, ver_map in symbol_versions.items():
+            best_row = max(
+                ver_map.values(),
+                key=lambda x: (
+                    float(x["net_pnl"]),
+                    (int(x["wins"]) / max(1, int(x["wins"]) + int(x["losses"]))),
+                    _version_sort_key(str(x["version"]), int(x["max_epoch"])),
+                ),
+            )
+            b_cnt = int(best_row["wins"]) + int(best_row["losses"])
+            optimal_by_symbol.append(
+                {
+                    "symbol": sym,
+                    "best_version": best_row["version"],
+                    "wins": int(best_row["wins"]),
+                    "losses": int(best_row["losses"]),
+                    "trades": b_cnt,
+                    "win_rate": round((int(best_row["wins"]) / b_cnt) if b_cnt > 0 else 0.0, 4),
+                    "net_pnl": round(float(best_row["net_pnl"]), 2),
+                    "versions_tested": len(ver_map),
+                }
+            )
+        optimal_by_symbol.sort(key=lambda x: float(x["net_pnl"]), reverse=True)
+
+        recent_deals = sorted(
+            enriched_deals,
+            key=lambda d: (int(d.get("epoch", 0) or 0), str(d.get("deal_ticket", ""))),
+            reverse=True,
+        )
+        return {
+            "versions": versions_list,
+            "optimal_version_by_symbol": optimal_by_symbol,
+            "recent_deals": recent_deals,
+        }
+
+    def _match_version_entry(self, versions: List[Dict[str, Any]], version_filter: str) -> Optional[Dict[str, Any]]:
+        q = str(version_filter or "").strip().lower().lstrip("v")
+        if not q:
+            return None
+        for entry in versions:
+            if str(entry["version"]).lower().lstrip("v") == q:
+                return entry
+        for entry in versions:
+            if str(entry["version"]).lower().lstrip("v").startswith(q):
+                return entry
+        return None
+
+    def format_performance_html(self, version_filter: Optional[str] = None) -> str:
+        """Render Telegram HTML report with version-by-version attribution, optimal pairs, and latest trades."""
         summary = self.get_performance_summary()
+        ver_summary = self.get_version_performance_summary()
+        versions = ver_summary["versions"]
+
         lines = [
             "<b>📊 MERO TRADE LIVE PERFORMANCE &amp; FEEDBACK</b>",
             "━━━━━━━━━━━━━━━━━━━━",
+            f"<b>Active Build:</b> <code>{APP_VERSION}</code> | "
             f"<b>Closed Deals:</b> <code>{summary['total_trades']}</code> "
-            f"(<code>{summary['wins']}W</code> / <code>{summary['losses']}L</code>, "
-            f"WR: <code>{summary['win_rate']:.1%}</code>)",
+            f"(<code>{summary['wins']}W/{summary['losses']}L</code>, WR: <code>{summary['win_rate']:.1%}</code>)",
             f"<b>Net Realized PnL:</b> <code>${summary['net_pnl']:+.2f}</code> | "
             f"<b>Profit Factor:</b> <code>{summary['profit_factor']:.2f}</code>",
         ]
 
-        if summary["by_pair"]:
+        if version_filter:
+            matched = self._match_version_entry(versions, version_filter)
+            lines.append("━━━━━━━━━━━━━━━━━━━━")
+            if matched is None:
+                avail = ", ".join(v["version"] for v in versions) or "None"
+                lines.append(
+                    f"<i>No trades matched version <code>{version_filter}</code>. "
+                    f"Available: <code>{avail}</code></i>"
+                )
+            else:
+                lines.append(
+                    f"<b>🔎 VERSION DEEP DIVE: {matched['version']}</b>\n"
+                    f"• <b>Summary:</b> <code>{matched['wins']}W/{matched['losses']}L</code> "
+                    f"({matched['total_trades']}, WR <code>{matched['win_rate']:.1%}</code>) | "
+                    f"<code>${matched['net_pnl']:+.2f}</code> | PF <code>{matched['profit_factor']:.2f}</code>"
+                )
+                if matched["by_pair"]:
+                    lines.append("<b>By Symbol / Strategy:</b>")
+                    for pair in matched["by_pair"]:
+                        p_cnt = int(pair["wins"]) + int(pair["losses"])
+                        lines.append(
+                            f"  • <b>{pair['symbol']}</b> [<code>{pair['strategy_id']}</code>]: "
+                            f"<code>{pair['wins']}W/{pair['losses']}L</code> ({p_cnt}) | "
+                            f"<code>${float(pair['net_pnl']):+.2f}</code>"
+                        )
+                ver_deals = [d for d in ver_summary["recent_deals"] if d.get("app_version") == matched["version"]][:15]
+                if ver_deals:
+                    lines.append(f"<b>Latest {len(ver_deals)} Closed Deals ({matched['version']}):</b>")
+                    for tr in ver_deals:
+                        side_short = str(tr.get("side", "")).replace("_CLOSED", "")
+                        lines.append(
+                            f"  • <b>{tr['symbol']}</b> {side_short} <code>${float(tr['net_pnl']):+.2f}</code> "
+                            f"(<code>{tr.get('close_reason', '')}</code>)"
+                        )
+        elif versions:
+            lines.append("━━━━━━━━━━━━━━━━━━━━")
+            lines.append("<b>📦 Breakdown by Release Version:</b>")
+            for ver in versions:
+                lines.append(
+                    f"• <b>{ver['version']}</b>: <code>{ver['wins']}W/{ver['losses']}L</code> "
+                    f"({ver['total_trades']}, WR <code>{ver['win_rate']:.1%}</code>) | "
+                    f"<code>${ver['net_pnl']:+.2f}</code> | PF <code>{ver['profit_factor']:.2f}</code>"
+                )
+                sym_items = [
+                    f"<code>{s['symbol']}</code> {s['wins']}W/{s['losses']}L <code>${s['net_pnl']:+.2f}</code>"
+                    for s in ver["by_symbol"]
+                ]
+                for idx in range(0, len(sym_items), 3):
+                    lines.append("   " + " | ".join(sym_items[idx : idx + 3]))
+
+            opt_list = ver_summary["optimal_version_by_symbol"]
+            if opt_list:
+                lines.append("━━━━━━━━━━━━━━━━━━━━")
+                lines.append("<b>🏆 Optimal Version per Pair:</b>")
+                for opt in opt_list:
+                    lines.append(
+                        f"  • <b>{opt['symbol']}</b> → <code>{opt['best_version']}</code>: "
+                        f"<code>{opt['wins']}W/{opt['losses']}L</code> | <code>${opt['net_pnl']:+.2f}</code>"
+                    )
+
+            latest = ver_summary["recent_deals"][:8]
+            if latest:
+                lines.append("━━━━━━━━━━━━━━━━━━━━")
+                lines.append("<b>🕒 Latest Closed Trades (Last 8):</b>")
+                for tr in latest:
+                    side_short = str(tr.get("side", "")).replace("_CLOSED", "")
+                    lines.append(
+                        f"  • [<code>{tr['app_version']}</code>] <b>{tr['symbol']}</b> {side_short} "
+                        f"<code>${float(tr['net_pnl']):+.2f}</code> (<code>{tr.get('close_reason', '')}</code>)"
+                    )
+        elif summary["by_pair"]:
             lines.append("<b>By Symbol / Strategy:</b>")
             for pair in summary["by_pair"][:8]:
                 t_cnt = int(pair["wins"]) + int(pair["losses"])
@@ -340,4 +637,5 @@ class TradeFeedbackEngine:
             lines.append("<i>Use /reset_cooldown if you intentionally want to clear mutes.</i>")
         else:
             lines.append("<b>Cooldowns:</b> <code>None active</code>")
+        lines.append("<i>Tip: Send /performance v3.1.3 for a single-version deep dive.</i>")
         return "\n".join(lines)

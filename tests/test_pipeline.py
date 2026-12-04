@@ -1,6 +1,7 @@
 """Unit test suite for Mero Trade data cleaning, randomness audit, leak-free ML split, backtester, risk engine, MT5 queue/sync, and H1 scanner."""
 
 import csv
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -981,6 +982,62 @@ def test_v313_r75_sizing_guard_jd100_positive_tp_and_us100_session() -> None:
         assert us_cand.strategy_id != "OUTSIDE_ACTIVE_SESSION"
 
 
+def test_v314_versioned_performance_report_and_digest_sync() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir)
+        # Seed legacy registry entries (without explicit app_version) spanning v3.0.0, v3.1.2, v3.1.3
+        registry = {
+            "MERO-V300": {"order_id": "MERO-V300", "symbol": "EURUSD", "strategy_id": "S1_Trend_Breakout_H1", "registered_at": 1795770113},
+            "MERO-R75B": {"order_id": "MERO-R75B", "symbol": "R_75", "strategy_id": "S5_Streak_Spike_Catcher_H1", "registered_at": 1796048355},
+            "MERO-V312B": {"order_id": "MERO-V312B", "symbol": "R_25", "strategy_id": "S5_Streak_Spike_Catcher_AI_H1", "registered_at": 1796050000},
+            "MERO-V313A": {"order_id": "MERO-V313A", "symbol": "R_25", "strategy_id": "S5_Streak_Spike_Catcher_AI_H1", "registered_at": 1796216563},
+            "MERO-V313B": {"order_id": "MERO-V313B", "symbol": "BOOM500", "strategy_id": "S5_Streak_Spike_Catcher_H1", "registered_at": 1796313629},
+        }
+        (tmp_path / "order_registry.json").write_text(json.dumps(registry), encoding="utf-8")
+
+        state = AccountState(starting_balance=10000.0, current_equity=10000.0, peak_equity=10000.0, daily_start_equity=10000.0)
+        adapter = MT5BrokerAdapter(bridge_dir=tmp_path, account_state=state, allow_live_trading=False)
+        # Register a brand-new v3.1.4 order via register_order
+        adapter.feedback_engine.register_order("MERO-V314A", "1HZ100V", "S5_Streak_Spike_Catcher_AI_H1", "A_PLUS", 2254.0, 2195.0, 2373.0)
+
+        now_ts = int(time.time())
+        with open(tmp_path / "closed_trades.csv", "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["deal_ticket", "epoch", "order_id", "canonical_symbol", "side", "volume", "price_close", "profit", "swap", "commission", "close_reason"])
+            w.writerow([1001, 1795650000, "MERO-LEG1", "XAUUSD", "BUY_CLOSED", "0.01", "3680.0", "194.00", "0.00", "0.00", "TP"])
+            w.writerow([1002, 1795785000, "MERO-V300", "EURUSD", "BUY_CLOSED", "0.10", "1.0950", "45.00", "0.00", "0.00", "TP"])
+            w.writerow([1003, 1796050000, "MERO-R75B", "R_75", "BUY_CLOSED", "2.00", "42700.0", "1220.30", "0.00", "0.00", "MANUAL_OR_EA"])
+            w.writerow([1004, 1796055000, "MERO-V312B", "R_25", "BUY_CLOSED", "1.50", "3020.0", "-29.02", "0.00", "0.00", "SL"])
+            w.writerow([1005, 1796267618, "MERO-V313A", "R_25", "BUY_CLOSED", "1.80", "3085.8", "65.67", "-0.38", "0.00", "TP"])
+            w.writerow([1006, 1796345588, "MERO-V313B", "BOOM500", "BUY_CLOSED", "0.47", "5892.6", "41.54", "-1.75", "0.00", "TP"])
+            w.writerow([1007, now_ts - 60, "MERO-V314A", "1HZ100V", "BUY_CLOSED", "1.00", "2373.0", "55.00", "0.00", "0.00", "TP"])
+
+        sync_res = adapter.sync_account_state()
+        assert sync_res["feedback_sync"]["new_deals"] == 7
+
+        ver_summary = adapter.feedback_engine.get_version_performance_summary()
+        versions_by_name = {v["version"]: v for v in ver_summary["versions"]}
+        assert {"v3.1.4", "v3.1.3", "v3.1.2", "v3.0.0", "v2.x_legacy"}.issubset(versions_by_name.keys())
+        assert versions_by_name["v3.1.3"]["wins"] == 2 and round(versions_by_name["v3.1.3"]["net_pnl"], 2) == 105.08
+        assert versions_by_name["v3.1.4"]["wins"] == 1 and versions_by_name["v3.1.4"]["net_pnl"] == 55.0
+
+        # Optimal version per pair must pick v3.1.3 for R_25 (+65.29 beats v3.1.2 -29.02)
+        opt_map = {o["symbol"]: o for o in ver_summary["optimal_version_by_symbol"]}
+        assert opt_map["R_25"]["best_version"] == "v3.1.3"
+
+        full_html = adapter.feedback_engine.format_performance_html()
+        for expected_tag in ("v3.1.4", "v3.1.3", "v3.1.2", "v3.0.0", "v2.x_legacy", "Optimal Version per Pair", "Latest Closed Trades", "BOOM500"):
+            assert expected_tag in full_html
+
+        chunks = split_html_chunks(full_html, max_len=900)
+        assert len(chunks) >= 1 and all(len(c) <= 900 for c in chunks)
+        rejoined = "\n".join(chunks)
+        assert "v3.1.3" in rejoined and "v3.1.4" in rejoined
+
+        only_313 = adapter.feedback_engine.format_performance_html(version_filter="3.1.3")
+        assert "VERSION DEEP DIVE: v3.1.3" in only_313 and "BOOM500" in only_313 and "1HZ100V" not in only_313
+
+
 if __name__ == "__main__":
     test_data_validation_and_cleaning()
     test_randomness_audit_on_synthetic_martingale()
@@ -1005,4 +1062,5 @@ if __name__ == "__main__":
     test_scanner_warm_cache_speed_and_chunked_telegram_scan()
     test_mt5_offline_heartbeat_guard_stale_inbox_and_live_data_check()
     test_v313_r75_sizing_guard_jd100_positive_tp_and_us100_session()
-    print("ALL 23 UNIT TEST SUITES PASSED.")
+    test_v314_versioned_performance_report_and_digest_sync()
+    print("ALL 24 UNIT TEST SUITES PASSED.")

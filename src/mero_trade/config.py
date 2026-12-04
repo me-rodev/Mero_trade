@@ -13,6 +13,33 @@ REPORTS_DIR = PROJECT_ROOT / "reports"
 MT5_BRIDGE_DIR = DATA_DIR / "mt5_bridge"
 ENV_FILE_PATH = PROJECT_ROOT / ".env"
 
+APP_VERSION: str = "v3.1.4"
+
+# Chronological release epoch boundaries (UTC) for retroactive version attribution
+VERSION_RELEASE_TIMELINE: Tuple[Tuple[str, int], ...] = (
+    ("v3.0.0", 1795766252),         # First v3.0.0 registered order (Nov 27, 2026)
+    ("v3.1.0-v3.1.1", 1795946546),  # 25-symbol expansion & macro news engine (Nov 29, 2026)
+    ("v3.1.2", 1796011806),         # 20-slot scaling & 36-bar weekend-safe EA (Nov 30, 2026)
+    ("v3.1.3", 1796146093),         # R_75 sizing fix, JD100 TP fix & 15-market watchlist (Dec 1, 2026)
+)
+
+
+def infer_release_version(
+    registered_epoch: int = 0,
+    strategy_id: str = "",
+    explicit_version: str = "",
+) -> str:
+    """Resolve the Mero Trade release version for an order/trade (explicit tag first, else release timeline)."""
+    clean_ver = str(explicit_version or "").strip()
+    if clean_ver:
+        return clean_ver
+    if str(strategy_id or "").strip().upper() == "MT5_LEGACY" or registered_epoch <= 0:
+        return "v2.x_legacy"
+    for ver_label, start_epoch in reversed(VERSION_RELEASE_TIMELINE):
+        if registered_epoch >= start_epoch:
+            return ver_label
+    return "v2.x_legacy"
+
 
 def load_dotenv_file(env_path: Path = ENV_FILE_PATH) -> Dict[str, str]:
     """Load key=value pairs from local .env file into os.environ without external dependencies."""

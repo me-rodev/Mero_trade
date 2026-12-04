@@ -11,7 +11,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from mero_trade.config import ALL_INSTRUMENTS, DEFAULT_LIVE_PORTFOLIO, ENV_FILE_PATH, load_dotenv_file
+from mero_trade.config import ALL_INSTRUMENTS, APP_VERSION, DEFAULT_LIVE_PORTFOLIO, ENV_FILE_PATH, load_dotenv_file
 from mero_trade.data.mt5_client import get_mt5_common_files_dir
 from mero_trade.data.news_client import MacroNewsEngine
 from mero_trade.execution.mt5_adapter import MT5BrokerAdapter
@@ -193,7 +193,7 @@ def build_welcome_html(
     syn_cnt = sum(1 for s in DEFAULT_LIVE_PORTFOLIO if ALL_INSTRUMENTS[s].category.startswith("synthetic_"))
     fin_cnt = len(DEFAULT_LIVE_PORTFOLIO) - syn_cnt
     return (
-        f"<b>🤖 Mero Trade v3.1.3 AI &amp; MT5 Control (@{bot_username})</b>\n"
+        f"<b>🤖 Mero Trade {APP_VERSION} AI &amp; MT5 Control (@{bot_username})</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"✅ <b>Deriv MT5 Bridge:</b> <code>MeroTradeBridgeEA v3.12</code> (BE/Trailing + 36h Bar Stop + Calendar)\n"
         f"✅ <b>Engine:</b> <code>H4+H1 Confluence</code> | <code>Triple-Barrier AI</code> | <code>Macro News Guard</code>\n"
@@ -207,7 +207,7 @@ def build_welcome_html(
         f"• /news — Upcoming USD/EUR economic calendar &amp; live macro sentiment\n"
         f"• /signal [SYMBOL] — Evaluate H4+H1 setup (e.g. <code>/signal XAUUSD</code>)\n"
         f"• /status — Live balance, portfolio heat, open trades &amp; cooldowns\n"
-        f"• /performance — Closed-trade win rate, PnL &amp; strategy feedback\n"
+        f"• /performance [ver] — All-version PnL, optimal pairs &amp; recent trades\n"
         f"• /reset_cooldown — Clear strategy loss cooldown locks\n"
         f"• /mode [semi|auto|signal] — Switch execution mode\n"
         f"• /kill — Request Emergency Kill Switch (2-step confirmation required)\n"
@@ -305,7 +305,7 @@ def format_status_html(
     else:
         sync_badge = "Local State (waiting for EA v3.12 export)"
     return (
-        f"<b>📈 MERO TRADE v3.1.3 ACCOUNT STATUS</b>\n"
+        f"<b>📈 MERO TRADE {APP_VERSION} ACCOUNT STATUS</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"<b>Sync Source:</b> <code>{sync_badge}</code>\n"
         f"<b>Execution Mode:</b> <code>{mode.value}</code>\n"
@@ -510,15 +510,19 @@ def run_telegram_bot_service(
         today_utc = time.strftime("%Y-%m-%d", time.gmtime())
         if daemon and today_utc != last_digest_date:
             try:
-                adapter.sync_account_state()
-                digest_html = (
-                    "📅 <b>MERO TRADE DAILY P&amp;L DIGEST</b>\n"
-                    + adapter.feedback_engine.format_performance_html()
-                )
-                _tg_api_call(token, "sendMessage", {"chat_id": chat_id, "text": digest_html, "parse_mode": "HTML"})
+                sync_info = adapter.sync_account_state()
+                # Wait for Deriv MT5 to come online after wake-up so overnight closed deals export first
+                mt5_ready = not (sync_info.get("synced") and not sync_info.get("mt5_online", True))
+                if mt5_ready:
+                    digest_html = (
+                        "📅 <b>MERO TRADE DAILY P&amp;L DIGEST</b>\n"
+                        + adapter.feedback_engine.format_performance_html()
+                    )
+                    _send_html_chunked(token, chat_id, digest_html)
+                    last_digest_date = today_utc
             except Exception as exc:
                 logger.warning("Daily digest error: %s", exc)
-            last_digest_date = today_utc
+                last_digest_date = today_utc
 
         if (now - last_scan_ts) >= scan_interval_sec:
             try:
@@ -753,14 +757,12 @@ def run_telegram_bot_service(
                             )
                     elif text.startswith("/performance") or text.startswith("/report"):
                         adapter.sync_account_state()
-                        _tg_api_call(
+                        parts = text.split()
+                        ver_arg = parts[1].strip() if len(parts) > 1 else None
+                        _send_html_chunked(
                             token,
-                            "sendMessage",
-                            {
-                                "chat_id": chat_id,
-                                "text": adapter.feedback_engine.format_performance_html(),
-                                "parse_mode": "HTML",
-                            },
+                            chat_id,
+                            adapter.feedback_engine.format_performance_html(version_filter=ver_arg),
                         )
                     elif text.startswith("/reset_cooldown"):
                         cleared = adapter.feedback_engine.reset_cooldowns()

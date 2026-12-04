@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from mero_trade.config import ALL_INSTRUMENTS, MT5_BRIDGE_DIR
+from mero_trade.config import ALL_INSTRUMENTS, APP_VERSION, MT5_BRIDGE_DIR
 from mero_trade.data.mt5_client import HAS_MT5_PKG, get_mt5_common_files_dir, mt5
 from mero_trade.execution.broker_base import BrokerAdapter
 from mero_trade.execution.feedback import TradeFeedbackEngine
@@ -381,6 +381,8 @@ class MT5BrokerAdapter(BrokerAdapter):
                         cfg_sp = ALL_INSTRUMENTS.get(canon_sym)
                         if live_sp and live_sp.tick_value > 0.0 and live_sp.tick_size > 0.0:
                             val_pt = live_sp.tick_value / live_sp.tick_size
+                            if live_sp.contract_size > 0.0 and val_pt < (live_sp.contract_size * 0.5):
+                                val_pt = live_sp.contract_size
                         elif cfg_sp is not None:
                             val_pt = cfg_sp.contract_size
                         else:
@@ -502,6 +504,7 @@ class MT5BrokerAdapter(BrokerAdapter):
             entry_price=decision.signal.entry_price,
             sl=decision.signal.stop_loss,
             tp=decision.signal.take_profit,
+            app_version=APP_VERSION,
         )
         self.audit_log.append(rec)
         return rec
