@@ -219,6 +219,20 @@ class MT5BrokerAdapter(BrokerAdapter):
         """Ensure real-money execution is blocked unless explicitly unlocked."""
         if self.allow_live_trading:
             return True, "Live trading explicitly unlocked."
+        acc_file = self.bridge_dir / "account_state.csv"
+        if acc_file.exists():
+            try:
+                with open(acc_file, "r", newline="", encoding="utf-8") as f:
+                    rows = list(csv.DictReader(f))
+                if rows:
+                    t_mode = int(float(rows[-1].get("trade_mode", 0) or 0))
+                    if t_mode != 0:
+                        return (
+                            False,
+                            f"SECURITY BLOCK: Connected MT5 bridge account is NOT Demo (trade_mode={t_mode}) and allow_live_trading=False.",
+                        )
+            except (OSError, ValueError):
+                pass
         if HAS_MT5_PKG and mt5 is not None and mt5.initialize():
             info = mt5.account_info()
             if info is not None and getattr(info, "trade_mode", 0) != getattr(mt5, "ACCOUNT_TRADE_MODE_DEMO", 0):

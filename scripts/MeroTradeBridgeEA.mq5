@@ -1,9 +1,9 @@
 //+------------------------------------------------------------------+
 //|                                            MeroTradeBridgeEA.mq5 |
-//| Mero Trade v3.12 Bridge, Trade Mgmt, Economic Calendar & Feedback|
+//| Mero Trade v3.13 Bridge, Trade Mgmt, Economic Calendar & Feedback|
 //+------------------------------------------------------------------+
 #property copyright "Mero Trade Quantitative Platform"
-#property version   "3.12"
+#property version   "3.13"
 #property strict
 
 #include <Trade\Trade.mqh>
@@ -13,6 +13,7 @@ input int    InpCandleRefreshSec = 60;         // Bar-change H1/H4 check interva
 input int    InpExportBars       = 2500;       // Historical H1/H4 bars to export
 input long   InpMagicNumber      = 20261123;   // Mero Trade Magic Number
 input bool   InpDemoOnly         = true;       // Block execution on Real accounts
+input string InpBridgeFolder     = "mero_trade"; // Common\Files subfolder (use mero_trade_micro50 for $50 profile)
 input bool   InpEnableBreakeven  = true;       // Move SL to Breakeven at +InpBreakevenR
 input double InpBreakevenR       = 1.0;        // Profit R-multiple trigger for Breakeven
 input bool   InpEnableTrailing   = true;       // Engage proportional ATR trailing stop
@@ -790,6 +791,22 @@ void ProcessOrderInbox()
 //+------------------------------------------------------------------+
 int OnInit()
 {
+   string bridgeSub = InpBridgeFolder;
+   StringTrimLeft(bridgeSub);
+   StringTrimRight(bridgeSub);
+   if(bridgeSub == "")
+      bridgeSub = "mero_trade";
+   ExtBridgeFolder         = bridgeSub;
+   ExtInboxDir             = bridgeSub + "\\inbox";
+   ExtAckDir               = bridgeSub + "\\ack";
+   ExtLegacyInbox          = bridgeSub + "\\orders_inbox.csv";
+   ExtLegacyAck            = bridgeSub + "\\orders_ack.csv";
+   ExtAccountStateFile     = bridgeSub + "\\account_state.csv";
+   ExtOpenPositionsFile    = bridgeSub + "\\open_positions.csv";
+   ExtSymbolSpecsFile      = bridgeSub + "\\symbol_specs.csv";
+   ExtClosedTradesFile     = bridgeSub + "\\closed_trades.csv";
+   ExtEconomicCalendarFile = bridgeSub + "\\economic_calendar.csv";
+
    FolderCreate(ExtBridgeFolder, FILE_COMMON);
    FolderCreate(ExtInboxDir, FILE_COMMON);
    FolderCreate(ExtAckDir, FILE_COMMON);
@@ -820,7 +837,7 @@ int OnInit()
    ExportClosedTrades();
    ExportEconomicCalendar();
    EventSetTimer(InpTimerSeconds);
-   Print("MeroTradeBridgeEA v3.12 initialized. 25 symbols, BE/Trailing/36h-BarStop, live specs, Calendar & feedback active.");
+   Print("MeroTradeBridgeEA v3.13 initialized (", ExtBridgeFolder, "). 25 symbols, BE/Trailing/36h-BarStop, live specs, Calendar & feedback active.");
    return(INIT_SUCCEEDED);
 }
 

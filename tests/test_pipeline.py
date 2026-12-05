@@ -12,7 +12,7 @@ import pandas as pd
 
 from mero_trade.analytics.randomness import audit_crash_boom_spikes, run_randomness_audit
 from mero_trade.backtest.engine import evaluate_signal_series, simulate_execution_matched_backtest
-from mero_trade.config import ALL_INSTRUMENTS, DEFAULT_LIVE_PORTFOLIO, RiskConfig, SYNTHETIC_INSTRUMENTS
+from mero_trade.config import ALL_INSTRUMENTS, APP_VERSION, DEFAULT_LIVE_PORTFOLIO, RiskConfig, SYNTHETIC_INSTRUMENTS, get_account_profile
 from mero_trade.data.deriv_client import generate_structural_synthetic_data, validate_and_clean_candles
 from mero_trade.data.mt5_client import generate_higher_timeframe_data
 from mero_trade.data.news_client import MacroNewsEngine
@@ -985,20 +985,21 @@ def test_v313_r75_sizing_guard_jd100_positive_tp_and_us100_session() -> None:
 def test_v314_versioned_performance_report_and_digest_sync() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_path = Path(tmpdir)
-        # Seed legacy registry entries (without explicit app_version) spanning v3.0.0, v3.1.2, v3.1.3
+        # Seed legacy registry entries (without explicit app_version) spanning v3.0.0, v3.1.2, v3.1.3, v3.1.4
         registry = {
             "MERO-V300": {"order_id": "MERO-V300", "symbol": "EURUSD", "strategy_id": "S1_Trend_Breakout_H1", "registered_at": 1795770113},
             "MERO-R75B": {"order_id": "MERO-R75B", "symbol": "R_75", "strategy_id": "S5_Streak_Spike_Catcher_H1", "registered_at": 1796048355},
             "MERO-V312B": {"order_id": "MERO-V312B", "symbol": "R_25", "strategy_id": "S5_Streak_Spike_Catcher_AI_H1", "registered_at": 1796050000},
             "MERO-V313A": {"order_id": "MERO-V313A", "symbol": "R_25", "strategy_id": "S5_Streak_Spike_Catcher_AI_H1", "registered_at": 1796216563},
             "MERO-V313B": {"order_id": "MERO-V313B", "symbol": "BOOM500", "strategy_id": "S5_Streak_Spike_Catcher_H1", "registered_at": 1796313629},
+            "MERO-V314H": {"order_id": "MERO-V314H", "symbol": "R_10", "strategy_id": "S5_Streak_Spike_Catcher_AI_H1", "registered_at": 1796370000},
         }
         (tmp_path / "order_registry.json").write_text(json.dumps(registry), encoding="utf-8")
 
         state = AccountState(starting_balance=10000.0, current_equity=10000.0, peak_equity=10000.0, daily_start_equity=10000.0)
         adapter = MT5BrokerAdapter(bridge_dir=tmp_path, account_state=state, allow_live_trading=False)
-        # Register a brand-new v3.1.4 order via register_order
-        adapter.feedback_engine.register_order("MERO-V314A", "1HZ100V", "S5_Streak_Spike_Catcher_AI_H1", "A_PLUS", 2254.0, 2195.0, 2373.0)
+        # Register a brand-new order via register_order (auto-stamped with APP_VERSION)
+        adapter.feedback_engine.register_order("MERO-CURA", "1HZ100V", "S5_Streak_Spike_Catcher_AI_H1", "A_PLUS", 2254.0, 2195.0, 2373.0)
 
         now_ts = int(time.time())
         with open(tmp_path / "closed_trades.csv", "w", newline="", encoding="utf-8") as f:
@@ -1010,32 +1011,115 @@ def test_v314_versioned_performance_report_and_digest_sync() -> None:
             w.writerow([1004, 1796055000, "MERO-V312B", "R_25", "BUY_CLOSED", "1.50", "3020.0", "-29.02", "0.00", "0.00", "SL"])
             w.writerow([1005, 1796267618, "MERO-V313A", "R_25", "BUY_CLOSED", "1.80", "3085.8", "65.67", "-0.38", "0.00", "TP"])
             w.writerow([1006, 1796345588, "MERO-V313B", "BOOM500", "BUY_CLOSED", "0.47", "5892.6", "41.54", "-1.75", "0.00", "TP"])
-            w.writerow([1007, now_ts - 60, "MERO-V314A", "1HZ100V", "BUY_CLOSED", "1.00", "2373.0", "55.00", "0.00", "0.00", "TP"])
+            w.writerow([1007, 1796379858, "MERO-V314H", "R_10", "BUY_CLOSED", "2.46", "4961.6", "65.92", "0.00", "0.00", "TP"])
+            w.writerow([1008, now_ts - 60, "MERO-CURA", "1HZ100V", "BUY_CLOSED", "1.00", "2373.0", "55.00", "0.00", "0.00", "TP"])
 
         sync_res = adapter.sync_account_state()
-        assert sync_res["feedback_sync"]["new_deals"] == 7
+        assert sync_res["feedback_sync"]["new_deals"] == 8
 
         ver_summary = adapter.feedback_engine.get_version_performance_summary()
         versions_by_name = {v["version"]: v for v in ver_summary["versions"]}
-        assert {"v3.1.4", "v3.1.3", "v3.1.2", "v3.0.0", "v2.x_legacy"}.issubset(versions_by_name.keys())
+        assert {APP_VERSION, "v3.1.4", "v3.1.3", "v3.1.2", "v3.0.0", "v2.x_legacy"}.issubset(versions_by_name.keys())
         assert versions_by_name["v3.1.3"]["wins"] == 2 and round(versions_by_name["v3.1.3"]["net_pnl"], 2) == 105.08
-        assert versions_by_name["v3.1.4"]["wins"] == 1 and versions_by_name["v3.1.4"]["net_pnl"] == 55.0
+        assert versions_by_name["v3.1.4"]["wins"] == 1 and versions_by_name["v3.1.4"]["net_pnl"] == 65.92
+        assert versions_by_name[APP_VERSION]["wins"] == 1 and versions_by_name[APP_VERSION]["net_pnl"] == 55.0
 
         # Optimal version per pair must pick v3.1.3 for R_25 (+65.29 beats v3.1.2 -29.02)
         opt_map = {o["symbol"]: o for o in ver_summary["optimal_version_by_symbol"]}
         assert opt_map["R_25"]["best_version"] == "v3.1.3"
 
         full_html = adapter.feedback_engine.format_performance_html()
-        for expected_tag in ("v3.1.4", "v3.1.3", "v3.1.2", "v3.0.0", "v2.x_legacy", "Optimal Version per Pair", "Latest Closed Trades", "BOOM500"):
+        for expected_tag in (APP_VERSION, "v3.1.4", "v3.1.3", "v3.1.2", "v3.0.0", "v2.x_legacy", "Optimal Version per Pair", "Latest Closed Trades", "BOOM500"):
             assert expected_tag in full_html
 
         chunks = split_html_chunks(full_html, max_len=900)
         assert len(chunks) >= 1 and all(len(c) <= 900 for c in chunks)
         rejoined = "\n".join(chunks)
-        assert "v3.1.3" in rejoined and "v3.1.4" in rejoined
+        assert "v3.1.3" in rejoined and "v3.1.4" in rejoined and APP_VERSION in rejoined
 
         only_313 = adapter.feedback_engine.format_performance_html(version_filter="3.1.3")
         assert "VERSION DEEP DIVE: v3.1.3" in only_313 and "BOOM500" in only_313 and "1HZ100V" not in only_313
+
+
+def test_v320_micro50_profile_isolation_min_lot_and_drawdown_guard() -> None:
+    from dataclasses import replace
+
+    demo_prof = get_account_profile("demo")
+    assert len(demo_prof.portfolio) == 15
+    assert demo_prof.bridge_subfolder == "mero_trade"
+    assert demo_prof.risk_config.max_open_positions == 20
+    assert demo_prof.risk_config.force_min_lot is False
+
+    micro_prof = get_account_profile("micro50")
+    assert micro_prof.portfolio == ("1HZ75V", "R_50", "R_10")
+    assert micro_prof.bridge_subfolder == "mero_trade_micro50"
+    assert micro_prof.risk_config.max_open_positions == 2
+    assert micro_prof.risk_config.force_min_lot is True
+    assert micro_prof.risk_config.max_drawdown_breaker_pct == 0.50
+
+    rm = RiskManager(config=micro_prof.risk_config)
+    state = AccountState(starting_balance=50.0, current_equity=50.0, peak_equity=50.0, daily_start_equity=50.0)
+
+    specs = {
+        "1HZ75V": LiveSymbolSpec("1HZ75V", 2995.89, 2997.11, 1.22, 0.01, 0.01, 0.01, 1.0, 0.05, 0.001, 80.0),
+        "R_50": LiveSymbolSpec("R_50", 76.37, 76.40, 0.0264, 0.0001, 0.0001, 0.0001, 1.0, 4.0, 0.01, 3700.0),
+        "R_10": LiveSymbolSpec("R_10", 4989.06, 4989.25, 0.188, 0.001, 0.001, 0.001, 1.0, 0.50, 0.01, 400.0),
+        "1HZ100V": LiveSymbolSpec("1HZ100V", 2182.77, 2183.33, 0.56, 0.01, 0.01, 0.01, 1.0, 1.0, 0.01, 330.0),
+        "1HZ25V": LiveSymbolSpec("1HZ25V", 965485.48, 965555.53, 70.05, 0.01, 0.01, 0.01, 1.0, 0.005, 0.001, 2.0),
+    }
+
+    dec_1hz75 = rm.evaluate_signal(TradeSignal("1HZ75V", -1, 2995.89, 3057.69, 2872.29, 0.60, "S5_H1"), state, live_spec=specs["1HZ75V"])
+    assert dec_1hz75.approved is True and dec_1hz75.position_size_units == 0.05 and dec_1hz75.risk_amount_currency == 3.09
+
+    dec_r50 = rm.evaluate_signal(TradeSignal("R_50", 1, 76.37, 75.40, 78.31, 0.60, "S4_AI_H1"), state, live_spec=specs["R_50"])
+    assert dec_r50.approved is True and dec_r50.position_size_units == 4.0 and dec_r50.risk_amount_currency == 3.88
+
+    dec_r10 = rm.evaluate_signal(TradeSignal("R_10", 1, 4989.06, 4976.90, 5013.38, 0.62, "S5_AI_H1"), state, live_spec=specs["R_10"])
+    assert dec_r10.approved is True and dec_r10.position_size_units == 0.50 and dec_r10.risk_amount_currency == 6.08
+
+    # Heavy Volatility indices (> $9 SL at min_lot) must be rejected on $50
+    blk_100v = rm.evaluate_signal(TradeSignal("1HZ100V", 1, 2182.77, 2127.14, 2294.03, 0.65, "S5_AI_H1"), state, live_spec=specs["1HZ100V"])
+    assert blk_100v.approved is False and "exceeds max cap" in blk_100v.reason
+    blk_25v = rm.evaluate_signal(TradeSignal("1HZ25V", 1, 965485.48, 959327.48, 977801.48, 0.65, "S5_AI_H1"), state, live_spec=specs["1HZ25V"])
+    assert blk_25v.approved is False and "exceeds max cap" in blk_25v.reason
+
+    # Max 2 open positions cap
+    state.open_positions["1HZ75V"] = dec_1hz75.signal
+    state.open_risk_by_symbol["1HZ75V"] = dec_1hz75.risk_amount_currency
+    state.open_positions["R_50"] = dec_r50.signal
+    state.open_risk_by_symbol["R_50"] = dec_r50.risk_amount_currency
+    blk_third = rm.evaluate_signal(dec_r10.signal, state, live_spec=specs["R_10"])
+    assert blk_third.approved is False and "Max open positions reached (2/2)" in blk_third.reason
+
+    # Hard -50% drawdown circuit breaker at $25 equity
+    dd_state = AccountState(starting_balance=50.0, current_equity=25.0, peak_equity=50.0, daily_start_equity=30.0)
+    blk_dd = rm.evaluate_signal(dec_1hz75.signal, dd_state, live_spec=specs["1HZ75V"])
+    assert blk_dd.approved is False and "Max drawdown circuit breaker" in blk_dd.reason
+
+    # A+ only filter mode
+    rm_aplus = RiskManager(config=replace(micro_prof.risk_config, require_a_plus_only=True))
+    blk_std = rm_aplus.evaluate_signal(
+        TradeSignal("1HZ75V", -1, 2995.89, 3057.69, 2872.29, 0.55, "S5_H1", conviction_tier="STANDARD"),
+        state=AccountState(starting_balance=50.0, current_equity=50.0, peak_equity=50.0, daily_start_equity=50.0),
+        live_spec=specs["1HZ75V"],
+    )
+    assert blk_std.approved is False and "A_PLUS" in blk_std.reason
+
+    # File-bridge Real account (trade_mode=2) blocks when allow_live_trading=False and executes when True
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir)
+        with open(tmp_path / "account_state.csv", "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["epoch", "balance", "equity", "margin_free", "trade_mode", "open_mero_count", "total_account_positions"])
+            w.writerow([int(time.time()), "50.00", "50.00", "45.00", 2, 0, 0])
+
+        guarded = MT5BrokerAdapter(bridge_dir=tmp_path, allow_live_trading=False, risk_manager=rm)
+        res_blk = guarded.dispatch_decision(rm.evaluate_signal(dec_1hz75.signal, AccountState(50.0, 50.0, 50.0, 50.0), mode=ExecutionMode.FULL_AUTO, live_spec=specs["1HZ75V"]))
+        assert res_blk["status"] == "BLOCKED_BY_DEMO_GUARDRAIL"
+
+        unlocked = MT5BrokerAdapter(bridge_dir=tmp_path, allow_live_trading=True, risk_manager=rm)
+        res_ok = unlocked.dispatch_decision(rm.evaluate_signal(dec_1hz75.signal, AccountState(50.0, 50.0, 50.0, 50.0), mode=ExecutionMode.FULL_AUTO, live_spec=specs["1HZ75V"]))
+        assert res_ok["status"] == "ORDER_SENT_TO_MT5_DEMO" and (tmp_path / "inbox" / f"{res_ok['order_id']}.csv").exists()
 
 
 if __name__ == "__main__":
@@ -1063,4 +1147,5 @@ if __name__ == "__main__":
     test_mt5_offline_heartbeat_guard_stale_inbox_and_live_data_check()
     test_v313_r75_sizing_guard_jd100_positive_tp_and_us100_session()
     test_v314_versioned_performance_report_and_digest_sync()
-    print("ALL 24 UNIT TEST SUITES PASSED.")
+    test_v320_micro50_profile_isolation_min_lot_and_drawdown_guard()
+    print("ALL 25 UNIT TEST SUITES PASSED.")

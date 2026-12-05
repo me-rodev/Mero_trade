@@ -13,7 +13,7 @@ REPORTS_DIR = PROJECT_ROOT / "reports"
 MT5_BRIDGE_DIR = DATA_DIR / "mt5_bridge"
 ENV_FILE_PATH = PROJECT_ROOT / ".env"
 
-APP_VERSION: str = "v3.1.4"
+APP_VERSION: str = "v3.2.0"
 
 # Chronological release epoch boundaries (UTC) for retroactive version attribution
 VERSION_RELEASE_TIMELINE: Tuple[Tuple[str, int], ...] = (
@@ -21,6 +21,7 @@ VERSION_RELEASE_TIMELINE: Tuple[Tuple[str, int], ...] = (
     ("v3.1.0-v3.1.1", 1795946546),  # 25-symbol expansion & macro news engine (Nov 29, 2026)
     ("v3.1.2", 1796011806),         # 20-slot scaling & 36-bar weekend-safe EA (Nov 30, 2026)
     ("v3.1.3", 1796146093),         # R_75 sizing fix, JD100 TP fix & 15-market watchlist (Dec 1, 2026)
+    ("v3.1.4", 1796358836),         # Version-attributed performance & MT5-synced digest (Dec 4, 2026)
 )
 
 
@@ -484,6 +485,12 @@ DEFAULT_LIVE_PORTFOLIO: Tuple[str, ...] = (
     "BOOM1000",
 )
 
+MICRO_50_PORTFOLIO: Tuple[str, ...] = (
+    "1HZ75V",
+    "R_50",
+    "R_10",
+)
+
 USD_CORRELATED_SYMBOLS: Tuple[str, ...] = ("EURUSD", "XAUUSD", "US100")
 FINANCIAL_SESSION_HOURS_UTC: Tuple[int, int] = (7, 17)
 US100_SESSION_HOURS_UTC: Tuple[int, int] = (12, 20)
@@ -517,6 +524,74 @@ class RiskConfig:
     news_blackout_minutes_after: int = 30
     enable_news_sentiment_veto: bool = True
     news_sentiment_veto_threshold: float = 0.45
+    force_min_lot: bool = False  # Lock sizing strictly to broker min_lot (for $50 micro accounts)
+    require_a_plus_only: bool = False  # Restrict entries to AI-confirmed A_PLUS setups only
+
+
+@dataclass(frozen=True)
+class AccountProfile:
+    """Isolated runtime profile (watchlist, bridge folder, Telegram channel & risk rules)."""
+
+    name: str
+    label: str
+    portfolio: Tuple[str, ...]
+    bridge_subfolder: str
+    outbox_filename: str
+    token_env_var: str
+    chat_id_env_var: str
+    default_starting_balance: float
+    risk_config: RiskConfig
+
+
+ACCOUNT_PROFILES: Dict[str, AccountProfile] = {
+    "demo": AccountProfile(
+        name="demo",
+        label="Demo Standard",
+        portfolio=DEFAULT_LIVE_PORTFOLIO,
+        bridge_subfolder="mero_trade",
+        outbox_filename="telegram_outbox.json",
+        token_env_var="TELEGRAM_BOT_TOKEN",
+        chat_id_env_var="TELEGRAM_CHAT_ID",
+        default_starting_balance=10_000.0,
+        risk_config=RiskConfig(),
+    ),
+    "micro50": AccountProfile(
+        name="micro50",
+        label="Micro $50 Volatility",
+        portfolio=MICRO_50_PORTFOLIO,
+        bridge_subfolder="mero_trade_micro50",
+        outbox_filename="telegram_outbox_micro50.json",
+        token_env_var="TELEGRAM_MICRO50_BOT_TOKEN",
+        chat_id_env_var="TELEGRAM_MICRO50_CHAT_ID",
+        default_starting_balance=50.0,
+        risk_config=RiskConfig(
+            risk_per_trade_pct=0.12,
+            standard_risk_per_trade_pct=0.08,
+            max_risk_per_trade_pct=0.18,
+            max_portfolio_heat_pct=0.28,
+            daily_loss_limit_pct=0.25,
+            max_drawdown_breaker_pct=0.50,
+            max_open_positions=2,
+            max_synthetic_open_positions=2,
+            max_jump_open_positions=0,
+            force_min_lot=True,
+            require_a_plus_only=False,
+            cooldown_consecutive_losses=2,
+            cooldown_hours=12.0,
+            enable_session_filter=True,
+            enable_news_filter=False,
+        ),
+    ),
+}
+
+
+def get_account_profile(name: str = "demo") -> AccountProfile:
+    """Resolve an isolated Mero Trade account profile by name."""
+    key = str(name or "demo").strip().lower()
+    if key not in ACCOUNT_PROFILES:
+        valid = ", ".join(ACCOUNT_PROFILES.keys())
+        raise ValueError(f"Unknown account profile '{name}'. Choose from: {valid}")
+    return ACCOUNT_PROFILES[key]
 
 
 @dataclass(frozen=True)

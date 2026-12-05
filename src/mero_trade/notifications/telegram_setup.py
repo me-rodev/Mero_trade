@@ -1,6 +1,7 @@
 """Interactive Telegram Bot setup, live H1 AI scanner daemon, mode switching, and MT5 execution callbacks."""
 
 import argparse
+from dataclasses import replace
 import json
 import logging
 import os
@@ -9,9 +10,19 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from mero_trade.config import ALL_INSTRUMENTS, APP_VERSION, DEFAULT_LIVE_PORTFOLIO, ENV_FILE_PATH, load_dotenv_file
+from mero_trade.config import (
+    ALL_INSTRUMENTS,
+    APP_VERSION,
+    AccountProfile,
+    DEFAULT_LIVE_PORTFOLIO,
+    ENV_FILE_PATH,
+    MT5_BRIDGE_DIR,
+    REPORTS_DIR,
+    get_account_profile,
+    load_dotenv_file,
+)
 from mero_trade.data.mt5_client import get_mt5_common_files_dir
 from mero_trade.data.news_client import MacroNewsEngine
 from mero_trade.execution.mt5_adapter import MT5BrokerAdapter
@@ -97,30 +108,30 @@ def _send_html_chunked(token: str, chat_id: str, text: str) -> None:
         _tg_api_call(token, "sendMessage", {"chat_id": chat_id, "text": part, "parse_mode": "HTML"})
 
 
-def save_chat_id_to_env(chat_id: str) -> None:
-    """Persist discovered TELEGRAM_CHAT_ID into local .env file."""
-    os.environ["TELEGRAM_CHAT_ID"] = chat_id
+def save_chat_id_to_env(chat_id: str, env_key: str = "TELEGRAM_CHAT_ID") -> None:
+    """Persist discovered Telegram chat ID into local .env file."""
+    os.environ[env_key] = chat_id
     if ENV_FILE_PATH.exists():
         lines = ENV_FILE_PATH.read_text(encoding="utf-8").splitlines()
         new_lines = []
         replaced = False
         for line in lines:
-            if line.strip().startswith("TELEGRAM_CHAT_ID="):
-                new_lines.append(f"TELEGRAM_CHAT_ID={chat_id}")
+            if line.strip().startswith(f"{env_key}="):
+                new_lines.append(f"{env_key}={chat_id}")
                 replaced = True
             else:
                 new_lines.append(line)
         if not replaced:
-            new_lines.append(f"TELEGRAM_CHAT_ID={chat_id}")
+            new_lines.append(f"{env_key}={chat_id}")
         ENV_FILE_PATH.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
 
 
-def sync_inbox_to_mt5_common(adapter: MT5BrokerAdapter) -> None:
-    """Atomically sync all per-order inbox files (and legacy inbox) to MetaQuotes Common/Files/mero_trade."""
+def sync_inbox_to_mt5_common(adapter: MT5BrokerAdapter, bridge_subfolder: str = "mero_trade") -> None:
+    """Atomically sync all per-order inbox files (and legacy inbox) to MetaQuotes Common/Files/<bridge_subfolder>."""
     common = get_mt5_common_files_dir()
     if common is None:
         return
-    dst_dir = common / "mero_trade"
+    dst_dir = common / bridge_subfolder
     if adapter.bridge_dir.resolve() == dst_dir.resolve():
         return
     dst_inbox_dir = dst_dir / "inbox"
@@ -187,23 +198,46 @@ def build_welcome_html(
     mode: ExecutionMode,
     max_positions: int,
     sync_info: Optional[Dict[str, Any]] = None,
+    profile: Optional[AccountProfile] = None,
+    risk_manager: Optional[RiskManager] = None,
+    allow_live: bool = False,
 ) -> str:
-    equity_str = f"${sync_info['equity']:,.2f}" if sync_info and sync_info.get("synced") else "Syncing with MT5..."
+    prof = profile or get_account_profile("demo")
+    rc = risk_manager.config if risk_manager is not None else prof.risk_config
+    equity_str = f"${sync_info['equity']:,.2f}" if sync_info and sync_info.get("synced") else f"${prof.default_starting_balance:,.2f} (waiting MT5)"
     open_cnt = sync_info.get("open_positions_count", 0) if sync_info else 0
-    syn_cnt = sum(1 for s in DEFAULT_LIVE_PORTFOLIO if ALL_INSTRUMENTS[s].category.startswith("synthetic_"))
-    fin_cnt = len(DEFAULT_LIVE_PORTFOLIO) - syn_cnt
+    syn_cnt = sum(1 for s in prof.portfolio if ALL_INSTRUMENTS[s].category.startswith("synthetic_"))
+    fin_cnt = len(prof.portfolio) - syn_cnt
+    if fin_cnt > 0 and syn_cnt > 0:
+        port_desc = f"{fin_cnt} Financial + {syn_cnt} Deriv Synthetics"
+    elif syn_cnt > 0:
+        port_desc = f"{syn_cnt} Volatility Indices ({', '.join(prof.portfolio)})"
+    else:
+        port_desc = f"{fin_cnt} Financial Pairs"
+    lot_tag = "MIN-LOT | " if rc.force_min_lot else ""
+    tier_tag = " | A+ ONLY" if rc.require_a_plus_only else ""
+    live_tag = "REAL/DEMO UNLOCKED" if allow_live else "DEMO GUARDED"
+    risk_str = (
+        f"min_lot (cap <code>{rc.max_risk_per_trade_pct:.0%}</code>) | <code>{rc.max_portfolio_heat_pct:.0%}</code> heat | "
+        f"<code>{rc.daily_loss_limit_pct:.0%}</code> daily | <code>{rc.max_drawdown_breaker_pct:.0%}</code> DD"
+        if rc.force_min_lot
+        else f"<code>{rc.standard_risk_per_trade_pct:.2%}–{rc.risk_per_trade_pct:.2%}</code>/trade | "
+        f"<code>{rc.max_portfolio_heat_pct:.1%}</code> heat | <code>{rc.daily_loss_limit_pct:.1%}</code> daily | "
+        f"<code>{rc.max_drawdown_breaker_pct:.1%}</code> DD"
+    )
     return (
         f"<b>🤖 Mero Trade {APP_VERSION} AI &amp; MT5 Control (@{bot_username})</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"✅ <b>Deriv MT5 Bridge:</b> <code>MeroTradeBridgeEA v3.12</code> (BE/Trailing + 36h Bar Stop + Calendar)\n"
+        f"✅ <b>Profile:</b> <code>{prof.label}</code> (<code>{lot_tag}{live_tag}{tier_tag}</code>)\n"
+        f"✅ <b>Deriv MT5 Bridge:</b> <code>MeroTradeBridgeEA v3.12+</code> (<code>{prof.bridge_subfolder}</code>)\n"
         f"✅ <b>Engine:</b> <code>H4+H1 Confluence</code> | <code>Triple-Barrier AI</code> | <code>Macro News Guard</code>\n"
         f"✅ <b>Execution Mode:</b> <code>{mode.value}</code>\n"
-        f"✅ <b>Demo Equity:</b> <code>{equity_str}</code> | <b>Open Slots:</b> <code>{open_cnt}/{max_positions}</code> (max 17 syn / 3 jump)\n"
-        f"✅ <b>Portfolio ({len(DEFAULT_LIVE_PORTFOLIO)} pairs):</b> <code>{fin_cnt} Financial + {syn_cnt} Deriv Synthetics</code>\n"
-        f"✅ <b>Risk Guardrails:</b> <code>0.18%–0.30%</code>/trade | <code>4.0%</code> heat | <code>4.5%</code> daily | <code>10.0%</code> DD\n"
+        f"✅ <b>Account Equity:</b> <code>{equity_str}</code> | <b>Open Slots:</b> <code>{open_cnt}/{max_positions}</code> (max {rc.max_synthetic_open_positions} syn / {rc.max_jump_open_positions} jump)\n"
+        f"✅ <b>Portfolio ({len(prof.portfolio)} pairs):</b> <code>{port_desc}</code>\n"
+        f"✅ <b>Risk Guardrails:</b> {risk_str}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"<b>Commands:</b>\n"
-        f"• /scan — Multi-timeframe H4+H1 scan across all {len(DEFAULT_LIVE_PORTFOLIO)} markets\n"
+        f"• /scan — Multi-timeframe H4+H1 scan across all {len(prof.portfolio)} markets\n"
         f"• /news — Upcoming USD/EUR economic calendar &amp; live macro sentiment\n"
         f"• /signal [SYMBOL] — Evaluate H4+H1 setup (e.g. <code>/signal XAUUSD</code>)\n"
         f"• /status — Live balance, portfolio heat, open trades &amp; cooldowns\n"
@@ -274,7 +308,9 @@ def format_status_html(
     rm: RiskManager,
     mode: ExecutionMode,
     sync_info: Dict[str, Any],
+    profile: Optional[AccountProfile] = None,
 ) -> str:
+    prof = profile or get_account_profile("demo")
     open_cnt = len(state.open_positions)
     max_pos = rm.config.max_open_positions
     pos_lines = []
@@ -298,15 +334,16 @@ def format_status_html(
 
     if sync_info.get("synced"):
         if sync_info.get("mt5_online", True):
-            sync_badge = "Live MT5 Synced"
+            sync_badge = f"Live MT5 Synced ({prof.bridge_subfolder})"
         else:
             stale_min = max(1, int(float(sync_info.get("stale_seconds", 0.0)) // 60))
             sync_badge = f"⚠️ MT5 EA OFFLINE (last sync {stale_min}m ago)"
     else:
-        sync_badge = "Local State (waiting for EA v3.12 export)"
+        sync_badge = f"Local State ({prof.bridge_subfolder})"
     return (
         f"<b>📈 MERO TRADE {APP_VERSION} ACCOUNT STATUS</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"<b>Profile:</b> <code>{prof.label}</code>\n"
         f"<b>Sync Source:</b> <code>{sync_badge}</code>\n"
         f"<b>Execution Mode:</b> <code>{mode.value}</code>\n"
         f"<b>Balance / Equity:</b> <code>${sync_info.get('balance', state.starting_balance):,.2f}</code> / "
@@ -334,6 +371,7 @@ def dispatch_candidate_to_bot(
     chat_id: str,
     notify_if_blocked: bool = False,
     require_live_data: bool = False,
+    bridge_subfolder: str = "mero_trade",
 ) -> Dict[str, Any]:
     """Evaluate a LiveSignalCandidate through RiskManager, publish approved signals to Telegram, and handle FULL_AUTO MT5 sync."""
     if require_live_data and cand.data_source != "deriv_mt5_ea_bridge_live":
@@ -403,7 +441,7 @@ def dispatch_candidate_to_bot(
     sent = bot.publish_decision(decision, timeframe="H1")
 
     if mode == ExecutionMode.FULL_AUTO and decision.approved:
-        sync_inbox_to_mt5_common(adapter)
+        sync_inbox_to_mt5_common(adapter, bridge_subfolder=bridge_subfolder)
         ack = wait_for_mt5_ack(adapter, sent["order_id"], wait_sec=5.0)
         if token and chat_id:
             _tg_api_call(
@@ -428,24 +466,50 @@ def run_telegram_bot_service(
     daemon: bool = False,
     scan_interval_sec: int = 60,
     scan_once: bool = False,
+    profile_name: str = "demo",
+    allow_live: bool = False,
+    a_plus_only: bool = False,
 ) -> None:
     """Connect to Telegram, sync MT5 state, run automated closed-bar H1 scanning, and handle commands/callbacks."""
     load_dotenv_file()
-    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    profile = get_account_profile(profile_name)
+    token = os.environ.get(profile.token_env_var, "").strip() or os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get(profile.chat_id_env_var, "").strip() or os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
     if not token:
-        logger.error("TELEGRAM_BOT_TOKEN is not set in %s.", ENV_FILE_PATH)
+        logger.error("Telegram bot token (%s / TELEGRAM_BOT_TOKEN) is not set in %s.", profile.token_env_var, ENV_FILE_PATH)
         return
 
     me = _tg_api_call(token, "getMe", timeout=6)
     bot_username = me.get("result", {}).get("username", "mero_trade_bot")
-    logger.info("Connected to Telegram Bot: @%s", bot_username)
+    logger.info("Connected to Telegram Bot: @%s (profile=%s)", bot_username, profile.name)
 
-    state = AccountState()
-    rm = RiskManager()
-    adapter = MT5BrokerAdapter(account_state=state, allow_live_trading=False, risk_manager=rm)
-    bot = TelegramSignalBot(adapter=adapter, bot_token=token, chat_id=chat_id)
+    risk_cfg = replace(profile.risk_config, require_a_plus_only=True) if a_plus_only else profile.risk_config
+    state = AccountState(
+        starting_balance=profile.default_starting_balance,
+        current_equity=profile.default_starting_balance,
+        peak_equity=profile.default_starting_balance,
+        daily_start_equity=profile.default_starting_balance,
+    )
+    rm = RiskManager(config=risk_cfg)
+    common = get_mt5_common_files_dir()
+    if common is not None:
+        bridge_dir = common / profile.bridge_subfolder
+    else:
+        bridge_dir = MT5_BRIDGE_DIR if profile.bridge_subfolder == "mero_trade" else (MT5_BRIDGE_DIR / profile.bridge_subfolder)
+
+    adapter = MT5BrokerAdapter(
+        bridge_dir=bridge_dir,
+        account_state=state,
+        allow_live_trading=allow_live,
+        risk_manager=rm,
+    )
+    bot = TelegramSignalBot(
+        adapter=adapter,
+        bot_token=token,
+        chat_id=chat_id,
+        outbox_path=REPORTS_DIR / profile.outbox_filename,
+    )
     news_engine = MacroNewsEngine(
         bridge_dir=adapter.bridge_dir,
         blackout_before_min=rm.config.news_blackout_minutes_before,
@@ -453,6 +517,7 @@ def run_telegram_bot_service(
         allow_network=True,
     )
     scanner = LiveH1Scanner(bridge_dir=adapter.bridge_dir, risk_config=rm.config, news_engine=news_engine)
+    active_portfolio = profile.portfolio
     current_mode = ExecutionMode.SEMI_AUTO
 
     sync_info = adapter.sync_account_state()
@@ -468,15 +533,15 @@ def run_telegram_bot_service(
             if discovered_id != chat_id:
                 chat_id = discovered_id
                 bot.chat_id = chat_id
-                save_chat_id_to_env(chat_id)
-                logger.info("Auto-discovered and saved TELEGRAM_CHAT_ID=%s to .env", chat_id)
+                save_chat_id_to_env(chat_id, env_key=profile.chat_id_env_var)
+                logger.info("Auto-discovered and saved %s=%s to .env", profile.chat_id_env_var, chat_id)
 
     if not chat_id:
         logger.warning("Still no messages in getUpdates for @%s. Make sure you tapped Start.", bot_username)
         return
 
     if scan_once:
-        candidates = [scanner.analyze_symbol(sym) for sym in DEFAULT_LIVE_PORTFOLIO]
+        candidates = [scanner.analyze_symbol(sym) for sym in active_portfolio]
         _send_html_chunked(token, chat_id, format_scan_summary_html(candidates))
         logger.info("Completed one-shot H1 scan and delivered summary to chat_id=%s.", chat_id)
         return
@@ -486,18 +551,33 @@ def run_telegram_bot_service(
         "sendMessage",
         {
             "chat_id": chat_id,
-            "text": build_welcome_html(bot_username, current_mode, rm.config.max_open_positions, sync_info),
+            "text": build_welcome_html(
+                bot_username,
+                current_mode,
+                rm.config.max_open_positions,
+                sync_info,
+                profile=profile,
+                risk_manager=rm,
+                allow_live=allow_live,
+            ),
             "parse_mode": "HTML",
         },
     )
-    logger.info("Online status card delivered to chat_id=%s (mode=%s, max_positions=%d).", chat_id, current_mode.value, rm.config.max_open_positions)
+    logger.info(
+        "Online status card delivered to chat_id=%s (profile=%s, mode=%s, max_positions=%d).",
+        chat_id,
+        profile.name,
+        current_mode.value,
+        rm.config.max_open_positions,
+    )
 
     if listen_seconds <= 0 and not daemon:
         return
 
     logger.info(
-        "Bot daemon active: scanning %d symbols every %ds and listening for commands/callbacks...",
-        len(DEFAULT_LIVE_PORTFOLIO),
+        "Bot daemon active [%s]: scanning %d symbols every %ds and listening for commands/callbacks...",
+        profile.name,
+        len(active_portfolio),
         scan_interval_sec,
     )
     end_time = float("inf") if daemon else (time.time() + listen_seconds)
@@ -548,7 +628,7 @@ def run_telegram_bot_service(
                             },
                         )
 
-                new_cands = scanner.scan_new_closed_bars(DEFAULT_LIVE_PORTFOLIO, max_cold_trains_per_cycle=4)
+                new_cands = scanner.scan_new_closed_bars(active_portfolio, max_cold_trains_per_cycle=4)
                 for cand in new_cands:
                     logger.info(
                         "New closed H1 signal: %s dir=%+d conf=%.2f%% (%s)",
@@ -569,6 +649,7 @@ def run_telegram_bot_service(
                         chat_id=chat_id,
                         notify_if_blocked=False,
                         require_live_data=True,
+                        bridge_subfolder=profile.bridge_subfolder,
                     )
                 last_scan_ts = time.time()
             except Exception as exc:
@@ -593,7 +674,7 @@ def run_telegram_bot_service(
                     _clear_inline_keyboard(token, cb_chat_id, cb_msg_id)
                     mt5_ack = None
                     if status in ("ORDER_SENT_TO_MT5_DEMO", "KILL_SWITCH_EXECUTED"):
-                        sync_inbox_to_mt5_common(adapter)
+                        sync_inbox_to_mt5_common(adapter, bridge_subfolder=profile.bridge_subfolder)
                         mt5_ack = wait_for_mt5_ack(adapter, str(res.get("order_id", "")), wait_sec=5.0)
                     _tg_api_call(
                         token,
@@ -659,7 +740,7 @@ def run_telegram_bot_service(
                     if c_id != chat_id:
                         chat_id = c_id
                         bot.chat_id = chat_id
-                        save_chat_id_to_env(chat_id)
+                        save_chat_id_to_env(chat_id, env_key=profile.chat_id_env_var)
 
                     if text.startswith("/start") or text == "hello":
                         sync_info = adapter.sync_account_state()
@@ -668,22 +749,30 @@ def run_telegram_bot_service(
                             "sendMessage",
                             {
                                 "chat_id": chat_id,
-                                "text": build_welcome_html(bot_username, current_mode, rm.config.max_open_positions, sync_info),
+                                "text": build_welcome_html(
+                                    bot_username,
+                                    current_mode,
+                                    rm.config.max_open_positions,
+                                    sync_info,
+                                    profile=profile,
+                                    risk_manager=rm,
+                                    allow_live=allow_live,
+                                ),
                                 "parse_mode": "HTML",
                             },
                         )
                     elif text.startswith("/scan"):
-                        if len(scanner._model_cache) < len(DEFAULT_LIVE_PORTFOLIO):
+                        if len(scanner._model_cache) < len(active_portfolio):
                             _tg_api_call(
                                 token,
                                 "sendMessage",
                                 {
                                     "chat_id": chat_id,
-                                    "text": f"⏳ Scanning &amp; warming models across all {len(DEFAULT_LIVE_PORTFOLIO)} markets...",
+                                    "text": f"⏳ Scanning &amp; warming models across all {len(active_portfolio)} markets...",
                                     "parse_mode": "HTML",
                                 },
                             )
-                        cands = [scanner.analyze_symbol(sym) for sym in DEFAULT_LIVE_PORTFOLIO]
+                        cands = [scanner.analyze_symbol(sym) for sym in active_portfolio]
                         _send_html_chunked(token, chat_id, format_scan_summary_html(cands))
                     elif text.startswith("/news"):
                         _send_html_chunked(token, chat_id, news_engine.format_news_briefing_html())
@@ -754,6 +843,7 @@ def run_telegram_bot_service(
                                 chat_id=chat_id,
                                 notify_if_blocked=True,
                                 require_live_data=True,
+                                bridge_subfolder=profile.bridge_subfolder,
                             )
                     elif text.startswith("/performance") or text.startswith("/report"):
                         adapter.sync_account_state()
@@ -814,7 +904,7 @@ def run_telegram_bot_service(
                             "sendMessage",
                             {
                                 "chat_id": chat_id,
-                                "text": format_status_html(state, adapter, rm, current_mode, sync_info),
+                                "text": format_status_html(state, adapter, rm, current_mode, sync_info, profile=profile),
                                 "parse_mode": "HTML",
                             },
                         )
@@ -904,6 +994,9 @@ def main() -> None:
     parser.add_argument("--scan-interval", type=int, default=60, help="Seconds between closed-bar H1 scans")
     parser.add_argument("--scan-once", action="store_true", help="Run one H1 portfolio scan and exit")
     parser.add_argument("--execute-approved", type=str, default="", help="Execute a live risk-sized Demo order on symbol")
+    parser.add_argument("--profile", type=str, default="demo", choices=["demo", "micro50"], help="Account profile")
+    parser.add_argument("--allow-live", action="store_true", help="Unlock execution on non-Demo MT5 accounts")
+    parser.add_argument("--a-plus-only", action="store_true", help="Restrict entries strictly to AI-confirmed A_PLUS setups")
     args = parser.parse_args()
     if args.execute_approved:
         execute_live_demo_verification(symbol=args.execute_approved)
@@ -913,6 +1006,9 @@ def main() -> None:
             daemon=args.daemon,
             scan_interval_sec=args.scan_interval,
             scan_once=args.scan_once,
+            profile_name=args.profile,
+            allow_live=args.allow_live,
+            a_plus_only=args.a_plus_only,
         )
 
 

@@ -213,6 +213,13 @@ class RiskManager:
                 f"REJECTED: Signal confidence {signal.confidence:.3f} below threshold {self.config.min_confidence_threshold:.3f}.",
             )
 
+        if self.config.require_a_plus_only and signal.conviction_tier != "A_PLUS":
+            return self._reject(
+                mode,
+                signal,
+                f"REJECTED: Profile requires A_PLUS (AI-confirmed) setups only (got {signal.conviction_tier}).",
+            )
+
         # 8. Stop distance validation & live spread spike check
         stop_dist = abs(signal.entry_price - signal.stop_loss)
         if stop_dist <= 0:
@@ -275,35 +282,61 @@ class RiskManager:
                 value_per_point = expected_vpp
             else:
                 value_per_point = derived_vpp
-            raw_lots = risk_amount / max(stop_dist * value_per_point, 1e-12)
-            step = max(live_spec.lot_step, 1e-4)
-            stepped_lots = math.floor((raw_lots / step) + 1e-9) * step
-            units = round(min(live_spec.max_lot, max(live_spec.min_lot, stepped_lots)), 4)
+            if self.config.force_min_lot:
+                units = round(live_spec.min_lot, 4)
+            else:
+                raw_lots = risk_amount / max(stop_dist * value_per_point, 1e-12)
+                step = max(live_spec.lot_step, 1e-4)
+                stepped_lots = math.floor((raw_lots / step) + 1e-9) * step
+                units = round(min(live_spec.max_lot, max(live_spec.min_lot, stepped_lots)), 4)
         elif spec is not None:
             value_per_point = spec.contract_size
-            raw_lots = risk_amount / max(stop_dist * value_per_point, 1e-12)
-            stepped_lots = math.floor((raw_lots / spec.lot_step) + 1e-9) * spec.lot_step
-            units = round(min(spec.max_lot, max(spec.min_lot, stepped_lots)), 4)
+            if self.config.force_min_lot:
+                units = round(spec.min_lot, 4)
+            else:
+                raw_lots = risk_amount / max(stop_dist * value_per_point, 1e-12)
+                stepped_lots = math.floor((raw_lots / spec.lot_step) + 1e-9) * spec.lot_step
+                units = round(min(spec.max_lot, max(spec.min_lot, stepped_lots)), 4)
         else:
             units = round(risk_amount / stop_dist, 4)
 
         effective_risk = round(units * stop_dist * value_per_point, 2)
-        max_allowed_risk = round(max(state.current_equity * self.config.max_risk_per_trade_pct, risk_amount * 2.0), 2)
-        if state.current_equity > 0.0 and effective_risk > max_allowed_risk:
-            return self._reject(
-                mode,
-                signal,
-                f"REJECTED: Minimum lot effective SL risk (${effective_risk:.2f}) exceeds max cap (${max_allowed_risk:.2f}).",
-            )
+        if self.config.force_min_lot:
+            max_allowed_risk = round(state.current_equity * self.config.max_risk_per_trade_pct, 2)
+            if state.current_equity > 0.0 and effective_risk > max_allowed_risk:
+                return self._reject(
+                    mode,
+                    signal,
+                    f"REJECTED: Minimum lot effective SL risk (${effective_risk:.2f}) exceeds max cap (${max_allowed_risk:.2f}).",
+                )
+            max_heat = state.current_equity * self.config.max_portfolio_heat_pct
+            if used_heat > 0.0 and (used_heat + effective_risk) > (max_heat + 1e-6):
+                return self._reject(
+                    mode,
+                    signal,
+                    f"REJECTED: Portfolio heat cap reached (${used_heat + effective_risk:.2f}/${max_heat:.2f}).",
+                )
+            reported_risk = effective_risk
+            reported_pct = effective_risk / max(state.current_equity, 1e-9)
+        else:
+            max_allowed_risk = round(max(state.current_equity * self.config.max_risk_per_trade_pct, risk_amount * 2.0), 2)
+            if state.current_equity > 0.0 and effective_risk > max_allowed_risk:
+                return self._reject(
+                    mode,
+                    signal,
+                    f"REJECTED: Minimum lot effective SL risk (${effective_risk:.2f}) exceeds max cap (${max_allowed_risk:.2f}).",
+                )
+            reported_risk = risk_amount
+            reported_pct = risk_pct
 
         return OrderDecision(
             approved=True,
             mode=mode,
             reason=(
-                f"APPROVED ({mode.value}, {signal.conviction_tier}): Risking {risk_pct:.2%} "
-                f"(${risk_amount:.2f}) with stop distance {stop_dist:.5f} ({units} lots)."
+                f"APPROVED ({mode.value}, {signal.conviction_tier}): Risking {reported_pct:.2%} "
+                f"(${reported_risk:.2f}) with stop distance {stop_dist:.5f} ({units} lots)."
             ),
             position_size_units=units,
-            risk_amount_currency=risk_amount,
+            risk_amount_currency=reported_risk,
             signal=signal,
         )
