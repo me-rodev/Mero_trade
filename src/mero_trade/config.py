@@ -13,7 +13,7 @@ REPORTS_DIR = PROJECT_ROOT / "reports"
 MT5_BRIDGE_DIR = DATA_DIR / "mt5_bridge"
 ENV_FILE_PATH = PROJECT_ROOT / ".env"
 
-APP_VERSION: str = "v3.2.0"
+APP_VERSION: str = "v3.3.0"
 
 # Chronological release epoch boundaries (UTC) for retroactive version attribution
 VERSION_RELEASE_TIMELINE: Tuple[Tuple[str, int], ...] = (
@@ -22,6 +22,7 @@ VERSION_RELEASE_TIMELINE: Tuple[Tuple[str, int], ...] = (
     ("v3.1.2", 1796011806),         # 20-slot scaling & 36-bar weekend-safe EA (Nov 30, 2026)
     ("v3.1.3", 1796146093),         # R_75 sizing fix, JD100 TP fix & 15-market watchlist (Dec 1, 2026)
     ("v3.1.4", 1796358836),         # Version-attributed performance & MT5-synced digest (Dec 4, 2026)
+    ("v3.2.0", 1796459835),         # Isolated micro50 profile (Dec 5, 2026)
 )
 
 
@@ -457,6 +458,70 @@ FINANCIAL_INSTRUMENTS: Dict[str, InstrumentSpec] = {
         annualization_bars_h1=6_000,
         description="US Tech 100 index CFD; strong NY cash-open momentum and multi-week trend regimes.",
     ),
+    "USDJPY": InstrumentSpec(
+        symbol="USDJPY",
+        display_name="US Dollar / Japanese Yen (USDJPY)",
+        category="forex",
+        typical_spread_points=0.015,
+        pip_size=0.01,
+        contract_size=650.0,  # Approx USD/pt per 1.0 lot offline fallback; live MT5 tick_value/tick_size overrides
+        min_lot=0.01,
+        lot_step=0.01,
+        max_lot=50.0,
+        mt5_aliases=("USDJPY", "USDJPYm", "USDJPY.a"),
+        deriv_ws_symbol="frxUSDJPY",
+        annualization_bars_m1=360_000,
+        annualization_bars_h1=6_000,
+        description="Major FX pair driven by US Treasury yields vs Bank of Japan policy.",
+    ),
+    "GBPUSD": InstrumentSpec(
+        symbol="GBPUSD",
+        display_name="British Pound / US Dollar (GBPUSD)",
+        category="forex",
+        typical_spread_points=0.00018,
+        pip_size=0.0001,
+        contract_size=100_000.0,  # 1 standard FX lot = 100,000 base units ($10/pip)
+        min_lot=0.01,
+        lot_step=0.01,
+        max_lot=50.0,
+        mt5_aliases=("GBPUSD", "GBPUSDm", "GBPUSD.a"),
+        deriv_ws_symbol="frxGBPUSD",
+        annualization_bars_m1=360_000,
+        annualization_bars_h1=6_000,
+        description="Liquid London/NY major pair driven by BoE/Fed differentials and session breakouts.",
+    ),
+    "EURJPY": InstrumentSpec(
+        symbol="EURJPY",
+        display_name="Euro / Japanese Yen (EURJPY)",
+        category="forex",
+        typical_spread_points=0.020,
+        pip_size=0.01,
+        contract_size=650.0,  # Approx USD/pt per 1.0 lot offline fallback; live MT5 tick_value/tick_size overrides
+        min_lot=0.01,
+        lot_step=0.01,
+        max_lot=50.0,
+        mt5_aliases=("EURJPY", "EURJPYm", "EURJPY.a"),
+        deriv_ws_symbol="frxEURJPY",
+        annualization_bars_m1=360_000,
+        annualization_bars_h1=6_000,
+        description="Non-USD FX cross driven by ECB vs BoJ policy and global risk appetite.",
+    ),
+    "GBPJPY": InstrumentSpec(
+        symbol="GBPJPY",
+        display_name="British Pound / Japanese Yen (GBPJPY)",
+        category="forex",
+        typical_spread_points=0.025,
+        pip_size=0.01,
+        contract_size=650.0,  # Approx USD/pt per 1.0 lot offline fallback; live MT5 tick_value/tick_size overrides
+        min_lot=0.01,
+        lot_step=0.01,
+        max_lot=50.0,
+        mt5_aliases=("GBPJPY", "GBPJPYm", "GBPJPY.a"),
+        deriv_ws_symbol="frxGBPJPY",
+        annualization_bars_m1=360_000,
+        annualization_bars_h1=6_000,
+        description="High-momentum non-USD cross with strong H4+H1 trend follow-through.",
+    ),
 }
 
 # Backwards compatibility alias
@@ -471,18 +536,19 @@ DEFAULT_LIVE_PORTFOLIO: Tuple[str, ...] = (
     "XAUUSD",
     "EURUSD",
     "US100",
+    "USDJPY",
+    "GBPUSD",
+    "EURJPY",
+    "GBPJPY",
     "R_10",
     "1HZ10V",
-    "R_25",
     "1HZ25V",
     "R_50",
     "1HZ50V",
-    "R_75",
     "1HZ75V",
     "R_100",
     "1HZ100V",
     "BOOM500",
-    "BOOM1000",
 )
 
 MICRO_50_PORTFOLIO: Tuple[str, ...] = (
@@ -491,9 +557,25 @@ MICRO_50_PORTFOLIO: Tuple[str, ...] = (
     "R_10",
 )
 
-USD_CORRELATED_SYMBOLS: Tuple[str, ...] = ("EURUSD", "XAUUSD", "US100")
+# Net directional sign per +1 BUY trade: +1 = Long USD, -1 = Short USD
+USD_DIRECTIONAL_EXPOSURE: Dict[str, int] = {
+    "EURUSD": -1,
+    "GBPUSD": -1,
+    "XAUUSD": -1,
+    "US100": -1,
+    "USDJPY": 1,
+}
+# Net directional sign per +1 BUY trade: -1 = Short JPY (Long base/JPY)
+JPY_DIRECTIONAL_EXPOSURE: Dict[str, int] = {
+    "USDJPY": -1,
+    "EURJPY": -1,
+    "GBPJPY": -1,
+}
+USD_CORRELATED_SYMBOLS: Tuple[str, ...] = tuple(USD_DIRECTIONAL_EXPOSURE.keys())
+JPY_CORRELATED_SYMBOLS: Tuple[str, ...] = tuple(JPY_DIRECTIONAL_EXPOSURE.keys())
 FINANCIAL_SESSION_HOURS_UTC: Tuple[int, int] = (7, 17)
 US100_SESSION_HOURS_UTC: Tuple[int, int] = (12, 20)
+JPY_SESSION_HOURS_UTC: Tuple[int, int] = (0, 17)
 MT5_NASDAQ_ALIASES: Tuple[str, ...] = ("US100", "USTEC", "NAS100", "US Tech 100", "NDX")
 
 
@@ -508,9 +590,11 @@ class RiskConfig:
     daily_loss_limit_pct: float = 0.045  # 4.5% daily stop
     max_drawdown_breaker_pct: float = 0.10  # 10.0% circuit breaker
     max_open_positions: int = 20
-    max_synthetic_open_positions: int = 17  # Reserve all 3 slots for macro financial markets
+    max_synthetic_open_positions: int = 13  # Reserve all 7 slots for macro financial markets
     max_jump_open_positions: int = 3  # Cap bidirectional gap-risk Jump indices
     max_correlated_usd_positions: int = 2
+    max_correlated_jpy_positions: int = 2
+    enable_s2_pullback: bool = False  # Disabled after 0W/5L (-$148.56) live audit
     min_confidence_threshold: float = 0.53  # Minimum calibrated win probability
     max_spread_to_sl_ratio: float = 0.12  # Skip entry if live spread > 12% of SL distance
     allow_counter_spike: bool = False  # Block CRASH* BUY & BOOM* SELL gap-slippage exposure

@@ -15,6 +15,7 @@ from mero_trade.config import (
     DEFAULT_LIVE_PORTFOLIO,
     FINANCIAL_SESSION_HOURS_UTC,
     InstrumentSpec,
+    JPY_SESSION_HOURS_UTC,
     MT5_BRIDGE_DIR,
     RAW_DATA_DIR,
     RiskConfig,
@@ -47,10 +48,14 @@ from mero_trade.ml.pipeline import (
 compute_causal_features_live = compute_feature_frame
 
 PREFERRED_STRATEGY_BY_SYMBOL: Dict[str, Tuple[str, str]] = {
-    # Macro financial markets
-    "EURUSD": ("S1_Trend_Breakout", "S2_Trend_Pullback"),
-    "XAUUSD": ("S1_Trend_Breakout", "S2_Trend_Pullback"),
-    "US100": ("S1_Trend_Breakout", "S2_Trend_Pullback"),
+    # Macro financial markets (S2_Trend_Pullback disabled after 0W/5L live audit)
+    "EURUSD": ("S1_Trend_Breakout", ""),
+    "XAUUSD": ("S1_Trend_Breakout", ""),
+    "US100": ("S1_Trend_Breakout", ""),
+    "USDJPY": ("S1_Trend_Breakout", ""),
+    "GBPUSD": ("S1_Trend_Breakout", ""),
+    "EURJPY": ("S1_Trend_Breakout", ""),
+    "GBPJPY": ("S1_Trend_Breakout", ""),
     # Volatility indices (2s and 1s ticks)
     "R_10": ("S5_Streak_Spike_Catcher", "S4_Mean_Reversion_BB_RSI"),
     "1HZ10V": ("S5_Streak_Spike_Catcher", "S4_Mean_Reversion_BB_RSI"),
@@ -63,30 +68,30 @@ PREFERRED_STRATEGY_BY_SYMBOL: Dict[str, Tuple[str, str]] = {
     "R_100": ("S5_Streak_Spike_Catcher", "S4_Mean_Reversion_BB_RSI"),
     "1HZ100V": ("S5_Streak_Spike_Catcher", "S4_Mean_Reversion_BB_RSI"),
     # Boom & Crash series
-    "BOOM300N": ("S5_Streak_Spike_Catcher", "S2_Trend_Pullback"),
-    "BOOM500": ("S5_Streak_Spike_Catcher", "S2_Trend_Pullback"),
-    "BOOM1000": ("S5_Streak_Spike_Catcher", "S2_Trend_Pullback"),
+    "BOOM300N": ("S5_Streak_Spike_Catcher", ""),
+    "BOOM500": ("S5_Streak_Spike_Catcher", ""),
+    "BOOM1000": ("S5_Streak_Spike_Catcher", ""),
     "CRASH300N": ("S4_Mean_Reversion_BB_RSI", "S1_Trend_Breakout"),
     "CRASH500": ("S4_Mean_Reversion_BB_RSI", "S1_Trend_Breakout"),
     "CRASH1000": ("S4_Mean_Reversion_BB_RSI", "S1_Trend_Breakout"),
     # Step index
     "stpRNG": ("S4_Mean_Reversion_BB_RSI", "S5_Streak_Spike_Catcher"),
     # Jump indices
-    "JD10": ("S1_Trend_Breakout", "S2_Trend_Pullback"),
-    "JD25": ("S1_Trend_Breakout", "S2_Trend_Pullback"),
-    "JD50": ("S1_Trend_Breakout", "S2_Trend_Pullback"),
-    "JD75": ("S1_Trend_Breakout", "S2_Trend_Pullback"),
-    "JD100": ("S1_Trend_Breakout", "S2_Trend_Pullback"),
+    "JD10": ("S1_Trend_Breakout", ""),
+    "JD25": ("S1_Trend_Breakout", ""),
+    "JD50": ("S1_Trend_Breakout", ""),
+    "JD75": ("S1_Trend_Breakout", ""),
+    "JD100": ("S1_Trend_Breakout", ""),
 }
 
 
 def symbol_price_decimals(symbol: str) -> int:
     """Return appropriate display/rounding decimal places per Deriv instrument."""
-    if symbol == "EURUSD":
+    if symbol in ("EURUSD", "GBPUSD"):
         return 5
     if symbol == "R_50":
         return 4
-    if symbol in ("R_10", "R_25") or symbol.startswith("BOOM") or symbol.startswith("CRASH"):
+    if symbol in ("USDJPY", "EURJPY", "GBPJPY", "R_10", "R_25") or symbol.startswith("BOOM") or symbol.startswith("CRASH"):
         return 3
     if symbol == "stpRNG":
         return 1
@@ -584,11 +589,13 @@ class LiveH1Scanner:
         regime_label = f"regime_{reg_id} ({'Active Vol' if reg_id > 0 else 'Quiet Vol'})"
 
         rule_votes = _evaluate_rule_votes(row_closed)
+        if not self.risk_config.enable_s2_pullback:
+            rule_votes["S2_Trend_Pullback"] = 0
         primary_name, secondary_name = PREFERRED_STRATEGY_BY_SYMBOL.get(
             symbol, ("S1_Trend_Breakout", "S4_Mean_Reversion_BB_RSI")
         )
-        primary_vote = rule_votes.get(primary_name, 0)
-        secondary_vote = rule_votes.get(secondary_name, 0)
+        primary_vote = rule_votes.get(primary_name, 0) if primary_name else 0
+        secondary_vote = rule_votes.get(secondary_name, 0) if secondary_name else 0
 
         ai_vote = 0
         if ai_gate_passed:
@@ -609,7 +616,12 @@ class LiveH1Scanner:
         )
 
         bar_hour_utc = (bar_epoch // 3600) % 24
-        lo_hr, hi_hr = US100_SESSION_HOURS_UTC if symbol == "US100" else FINANCIAL_SESSION_HOURS_UTC
+        if symbol == "US100":
+            lo_hr, hi_hr = US100_SESSION_HOURS_UTC
+        elif symbol in ("USDJPY", "EURJPY", "GBPJPY"):
+            lo_hr, hi_hr = JPY_SESSION_HOURS_UTC
+        else:
+            lo_hr, hi_hr = FINANCIAL_SESSION_HOURS_UTC
         in_session = spec.category.startswith("synthetic_") or (lo_hr <= bar_hour_utc <= hi_hr)
 
         if use_session and not in_session and not force_directional:

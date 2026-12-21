@@ -5,7 +5,7 @@ from enum import Enum
 import math
 from typing import Dict, List, Optional
 
-from mero_trade.config import ALL_INSTRUMENTS, RiskConfig, USD_CORRELATED_SYMBOLS
+from mero_trade.config import ALL_INSTRUMENTS, JPY_DIRECTIONAL_EXPOSURE, RiskConfig, USD_DIRECTIONAL_EXPOSURE
 
 
 class ExecutionMode(str, Enum):
@@ -191,18 +191,38 @@ class RiskManager:
                 f"REJECTED: Counter-spike trade blocked ({signal.symbol} dir={signal.direction:+d}) to prevent SL gap slippage.",
             )
 
-        # 6. USD directional correlation cap
-        if signal.symbol in USD_CORRELATED_SYMBOLS:
+        # 6a. Net-USD directional correlation cap (USDJPY is inverted vs EURUSD/GBPUSD/XAUUSD/US100)
+        if signal.symbol in USD_DIRECTIONAL_EXPOSURE:
+            sig_usd_dir = signal.direction * USD_DIRECTIONAL_EXPOSURE[signal.symbol]
             same_dir_usd = sum(
                 1
                 for sym, pos in state.open_positions.items()
-                if sym in USD_CORRELATED_SYMBOLS and sym != signal.symbol and pos.direction == signal.direction
+                if sym in USD_DIRECTIONAL_EXPOSURE
+                and sym != signal.symbol
+                and (pos.direction * USD_DIRECTIONAL_EXPOSURE[sym]) == sig_usd_dir
             )
             if same_dir_usd >= self.config.max_correlated_usd_positions:
                 return self._reject(
                     mode,
                     signal,
                     f"REJECTED: USD correlation cap reached ({same_dir_usd}/{self.config.max_correlated_usd_positions} same-direction USD trades open).",
+                )
+
+        # 6b. Net-JPY directional correlation cap across USDJPY, EURJPY, GBPJPY
+        if signal.symbol in JPY_DIRECTIONAL_EXPOSURE:
+            sig_jpy_dir = signal.direction * JPY_DIRECTIONAL_EXPOSURE[signal.symbol]
+            same_dir_jpy = sum(
+                1
+                for sym, pos in state.open_positions.items()
+                if sym in JPY_DIRECTIONAL_EXPOSURE
+                and sym != signal.symbol
+                and (pos.direction * JPY_DIRECTIONAL_EXPOSURE[sym]) == sig_jpy_dir
+            )
+            if same_dir_jpy >= self.config.max_correlated_jpy_positions:
+                return self._reject(
+                    mode,
+                    signal,
+                    f"REJECTED: JPY correlation cap reached ({same_dir_jpy}/{self.config.max_correlated_jpy_positions} same-direction JPY trades open).",
                 )
 
         # 7. Model confidence threshold check
@@ -278,7 +298,8 @@ class RiskManager:
                 if live_spec.contract_size > 0.0
                 else (spec.contract_size if spec is not None else 0.0)
             )
-            if expected_vpp > 0.0 and derived_vpp < (expected_vpp * 0.5):
+            is_synthetic = spec is not None and spec.category.startswith("synthetic_")
+            if is_synthetic and expected_vpp > 0.0 and derived_vpp < (expected_vpp * 0.5):
                 value_per_point = expected_vpp
             else:
                 value_per_point = derived_vpp

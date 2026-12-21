@@ -395,7 +395,8 @@ class MT5BrokerAdapter(BrokerAdapter):
                         cfg_sp = ALL_INSTRUMENTS.get(canon_sym)
                         if live_sp and live_sp.tick_value > 0.0 and live_sp.tick_size > 0.0:
                             val_pt = live_sp.tick_value / live_sp.tick_size
-                            if live_sp.contract_size > 0.0 and val_pt < (live_sp.contract_size * 0.5):
+                            is_syn = cfg_sp is not None and cfg_sp.category.startswith("synthetic_")
+                            if is_syn and live_sp.contract_size > 0.0 and val_pt < (live_sp.contract_size * 0.5):
                                 val_pt = live_sp.contract_size
                         elif cfg_sp is not None:
                             val_pt = cfg_sp.contract_size

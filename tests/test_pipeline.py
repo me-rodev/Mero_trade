@@ -153,7 +153,7 @@ def test_mt5_bridge_and_telegram_interactive_callbacks() -> None:
 
 
 def test_higher_timeframe_financial_instruments() -> None:
-    for sym in ("XAUUSD", "EURUSD", "US100"):
+    for sym in ("XAUUSD", "EURUSD", "US100", "USDJPY", "GBPUSD", "EURJPY", "GBPJPY"):
         spec = ALL_INSTRUMENTS[sym]
         df_c, df_t = generate_higher_timeframe_data(spec, timeframe="H1", n_candles=800, seed=55)
         assert len(df_c) == 800
@@ -163,19 +163,27 @@ def test_higher_timeframe_financial_instruments() -> None:
 def test_five_simultaneous_positions_and_per_order_queue() -> None:
     cfg = RiskConfig()
     assert cfg.max_open_positions == 20
-    assert cfg.max_synthetic_open_positions == 17
+    assert cfg.max_synthetic_open_positions == 13
     assert cfg.max_jump_open_positions == 3
+    assert cfg.max_correlated_jpy_positions == 2
+    assert cfg.enable_s2_pullback is False
+    assert cfg.require_a_plus_only is False
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_path = Path(tmpdir)
         state = AccountState(starting_balance=10000.0, current_equity=10000.0, peak_equity=10000.0, daily_start_equity=10000.0)
-        rm = RiskManager()
+        # Allow 3 same-dir USD solely in this 20-slot queue capacity test (production default remains 2)
+        rm = RiskManager(RiskConfig(max_correlated_usd_positions=3))
         adapter = MT5BrokerAdapter(bridge_dir=tmp_path, account_state=state, allow_live_trading=False, risk_manager=rm)
 
-        # Open 20 distinct positions (3 Financial + 17 non-Jump Synthetics) in STANDARD tier ($18 each = $360 < $400 heat)
+        # Open 20 distinct positions (7 Financial + 13 non-Jump Synthetics) in STANDARD tier ($18 each = $360 < $400 heat)
         twenty_signals = [
             TradeSignal("EURUSD", 1, 1.0850, 1.0825, 1.0900, 0.58, "S1_H1", conviction_tier="STANDARD"),
             TradeSignal("XAUUSD", 1, 2650.0, 2635.0, 2680.0, 0.59, "S1_H1", conviction_tier="STANDARD"),
             TradeSignal("US100", -1, 18500.0, 18600.0, 18300.0, 0.58, "S1_H1", conviction_tier="STANDARD"),
+            TradeSignal("GBPUSD", -1, 1.2650, 1.2680, 1.2590, 0.58, "S1_H1", conviction_tier="STANDARD"),
+            TradeSignal("USDJPY", 1, 154.00, 153.50, 155.00, 0.58, "S1_H1", conviction_tier="STANDARD"),
+            TradeSignal("EURJPY", 1, 166.00, 165.40, 167.20, 0.58, "S1_H1", conviction_tier="STANDARD"),
+            TradeSignal("GBPJPY", -1, 194.50, 195.20, 193.10, 0.58, "S1_H1", conviction_tier="STANDARD"),
             TradeSignal("R_10", 1, 6500.0, 6480.0, 6540.0, 0.56, "S5_H1", conviction_tier="STANDARD"),
             TradeSignal("1HZ10V", 1, 9500.0, 9480.0, 9540.0, 0.56, "S5_H1", conviction_tier="STANDARD"),
             TradeSignal("R_25", -1, 2200.0, 2215.0, 2170.0, 0.56, "S5_H1", conviction_tier="STANDARD"),
@@ -186,12 +194,8 @@ def test_five_simultaneous_positions_and_per_order_queue() -> None:
             TradeSignal("1HZ75V", -1, 3300.0, 3340.0, 3220.0, 0.56, "S5_H1", conviction_tier="STANDARD"),
             TradeSignal("R_100", 1, 1800.0, 1780.0, 1840.0, 0.56, "S5_H1", conviction_tier="STANDARD"),
             TradeSignal("1HZ100V", 1, 900.0, 890.0, 920.0, 0.56, "S5_H1", conviction_tier="STANDARD"),
-            TradeSignal("BOOM300N", 1, 500.0, 490.0, 520.0, 0.57, "S5_H1", conviction_tier="STANDARD"),
-            TradeSignal("CRASH300N", -1, 500.0, 510.0, 480.0, 0.57, "S4_H1", conviction_tier="STANDARD"),
             TradeSignal("BOOM500", 1, 4500.0, 4480.0, 4540.0, 0.57, "S5_H1", conviction_tier="STANDARD"),
             TradeSignal("CRASH500", -1, 4500.0, 4520.0, 4460.0, 0.56, "S4_H1", conviction_tier="STANDARD"),
-            TradeSignal("BOOM1000", 1, 5000.0, 4970.0, 5060.0, 0.56, "S5_H1", conviction_tier="STANDARD"),
-            TradeSignal("CRASH1000", -1, 5000.0, 5030.0, 4940.0, 0.56, "S4_H1", conviction_tier="STANDARD"),
             TradeSignal("stpRNG", 1, 8500.0, 8490.0, 8520.0, 0.58, "S4_H1", conviction_tier="STANDARD"),
         ]
         order_ids = []
@@ -609,12 +613,12 @@ def test_approval_time_risk_revalidation_ttl_drift_and_persisted_risk_state() ->
 
 
 def test_expanded_25_symbol_portfolio_counter_spike_and_synthetic_cap() -> None:
-    assert len(ALL_INSTRUMENTS) == 25
-    assert len(DEFAULT_LIVE_PORTFOLIO) == 15
+    assert len(ALL_INSTRUMENTS) == 29
+    assert len(DEFAULT_LIVE_PORTFOLIO) == 16
     assert all(sym in ALL_INSTRUMENTS for sym in DEFAULT_LIVE_PORTFOLIO)
-    for req in ("XAUUSD", "EURUSD", "US100", "R_10", "1HZ10V", "R_50", "R_75", "1HZ75V", "R_100", "1HZ100V", "BOOM500", "BOOM1000"):
+    for req in ("XAUUSD", "EURUSD", "US100", "USDJPY", "GBPUSD", "EURJPY", "GBPJPY", "R_10", "1HZ10V", "R_50", "1HZ75V", "R_100", "1HZ100V", "BOOM500"):
         assert req in DEFAULT_LIVE_PORTFOLIO
-    for pruned in ("BOOM300N", "CRASH300N", "CRASH500", "CRASH1000", "stpRNG", "JD10", "JD25", "JD50", "JD75", "JD100"):
+    for pruned in ("BOOM1000", "R_75", "R_25", "BOOM300N", "CRASH300N", "CRASH500", "CRASH1000", "stpRNG", "JD10", "JD25", "JD50", "JD75", "JD100"):
         assert pruned not in DEFAULT_LIVE_PORTFOLIO
         assert pruned in ALL_INSTRUMENTS
 
@@ -646,20 +650,22 @@ def test_expanded_25_symbol_portfolio_counter_spike_and_synthetic_cap() -> None:
     assert fourth_jump.approved is False and "Max Jump-index positions reached" in fourth_jump.reason
     assert rm.evaluate_signal(TradeSignal("R_75", 1, 43500.0, 43000.0, 44500.0, 0.60, "S5_H1"), state).approved is True
 
-    # Max synthetic open positions cap (17/17 blocks 18th synthetic while reserving financial slot)
+    # Max synthetic open positions cap (13/13 blocks 14th synthetic while reserving 7 financial slots)
     extra_syns = (
         "R_10", "1HZ10V", "R_25", "1HZ25V", "R_50", "1HZ50V", "R_75", "1HZ75V",
-        "R_100", "1HZ100V", "BOOM300N", "CRASH300N", "BOOM500", "CRASH500",
+        "R_100", "1HZ100V",
     )
-    for idx_s, s_sym in enumerate(extra_syns):
-        state.open_positions[s_sym] = TradeSignal(s_sym, 1 if "CRASH" not in s_sym else -1, 100.0, 95.0, 110.0, 0.58, "S5_H1")
-    assert len(state.open_positions) == 17
+    for s_sym in extra_syns:
+        state.open_positions[s_sym] = TradeSignal(s_sym, 1, 100.0, 95.0, 110.0, 0.58, "S5_H1")
+    assert len(state.open_positions) == 13
 
-    eighteenth_syn = rm.evaluate_signal(TradeSignal("stpRNG", 1, 7400.0, 7380.0, 7440.0, 0.60, "S4_H1"), state)
-    assert eighteenth_syn.approved is False and "Max synthetic positions reached" in eighteenth_syn.reason
+    fourteenth_syn = rm.evaluate_signal(TradeSignal("stpRNG", 1, 7400.0, 7380.0, 7440.0, 0.60, "S4_H1"), state)
+    assert fourteenth_syn.approved is False and "Max synthetic positions reached" in fourteenth_syn.reason
 
     eu_ok = rm.evaluate_signal(TradeSignal("EURUSD", 1, 1.0900, 1.0875, 1.0950, 0.60, "S1_H1"), state)
     assert eu_ok.approved is True
+    ej_ok = rm.evaluate_signal(TradeSignal("EURJPY", 1, 166.00, 165.40, 167.20, 0.60, "S1_H1"), state)
+    assert ej_ok.approved is True
 
 
 def test_economic_calendar_blackout_guard_financial_vs_synthetic() -> None:
@@ -1045,7 +1051,7 @@ def test_v320_micro50_profile_isolation_min_lot_and_drawdown_guard() -> None:
     from dataclasses import replace
 
     demo_prof = get_account_profile("demo")
-    assert len(demo_prof.portfolio) == 15
+    assert len(demo_prof.portfolio) == 16
     assert demo_prof.bridge_subfolder == "mero_trade"
     assert demo_prof.risk_config.max_open_positions == 20
     assert demo_prof.risk_config.force_min_lot is False
@@ -1122,6 +1128,93 @@ def test_v320_micro50_profile_isolation_min_lot_and_drawdown_guard() -> None:
         assert res_ok["status"] == "ORDER_SENT_TO_MT5_DEMO" and (tmp_path / "inbox" / f"{res_ok['order_id']}.csv").exists()
 
 
+def test_v330_seven_financial_net_usd_jpy_caps_news_and_s2_disabled() -> None:
+    rm = RiskManager()
+    assert rm.config.require_a_plus_only is False
+    assert rm.config.enable_s2_pullback is False
+
+    # 1. Net-USD correlation cap (USDJPY inverted vs EURUSD/GBPUSD/XAUUSD/US100)
+    usd_state = AccountState(10000.0, 10000.0, 10000.0, 10000.0)
+    usd_state.open_positions["EURUSD"] = TradeSignal("EURUSD", 1, 1.0850, 1.0825, 1.0900, 0.60, "S1_H1")
+    usd_state.open_positions["GBPUSD"] = TradeSignal("GBPUSD", 1, 1.2650, 1.2620, 1.2710, 0.60, "S1_H1")
+    # SELL USDJPY is Short USD (3rd same-dir USD) -> MUST REJECT
+    uj_short_blk = rm.evaluate_signal(TradeSignal("USDJPY", -1, 154.0, 154.5, 153.0, 0.60, "S1_H1"), usd_state)
+    assert uj_short_blk.approved is False and "USD correlation cap" in uj_short_blk.reason
+    # BUY USDJPY is Long USD (opposite USD dir) -> MUST APPROVE
+    uj_long_ok = rm.evaluate_signal(TradeSignal("USDJPY", 1, 154.0, 153.5, 155.0, 0.60, "S1_H1"), usd_state)
+    assert uj_long_ok.approved is True
+
+    # 2. Net-JPY correlation cap across USDJPY, EURJPY, GBPJPY
+    jpy_state = AccountState(10000.0, 10000.0, 10000.0, 10000.0)
+    jpy_state.open_positions["USDJPY"] = TradeSignal("USDJPY", 1, 154.0, 153.5, 155.0, 0.60, "S1_H1")
+    jpy_state.open_positions["EURJPY"] = TradeSignal("EURJPY", 1, 166.0, 165.4, 167.2, 0.60, "S1_H1")
+    gj_long_blk = rm.evaluate_signal(TradeSignal("GBPJPY", 1, 194.5, 193.8, 195.9, 0.60, "S1_H1"), jpy_state)
+    assert gj_long_blk.approved is False and "JPY correlation cap" in gj_long_blk.reason
+    gj_short_ok = rm.evaluate_signal(TradeSignal("GBPJPY", -1, 194.5, 195.2, 193.1, 0.60, "S1_H1"), jpy_state)
+    assert gj_short_ok.approved is True
+
+    # 3. JPY live tick_value/tick_size sizing must NOT be overwritten by contract_size=100000
+    jpy_spec = LiveSymbolSpec("USDJPY", 154.000, 154.015, 0.015, 0.001, 0.65, 0.001, 100000.0, 0.01, 0.01, 50.0)
+    jpy_dec = rm.evaluate_signal(
+        TradeSignal("USDJPY", 1, 154.000, 153.500, 155.000, 0.60, "S1_H1", conviction_tier="A_PLUS"),
+        AccountState(10000.0, 10000.0, 10000.0, 10000.0),
+        live_spec=jpy_spec,
+    )
+    assert jpy_dec.approved is True and jpy_dec.position_size_units == 0.09
+
+    # 4. Synthetics still allow STANDARD tier (A_PLUS-only NOT enabled on demo)
+    syn_std = rm.evaluate_signal(
+        TradeSignal("R_10", 1, 4980.0, 4968.0, 5004.0, 0.55, "S5_H1", conviction_tier="STANDARD"),
+        AccountState(10000.0, 10000.0, 10000.0, 10000.0),
+    )
+    assert syn_std.approved is True
+
+    # 5. USD/EUR/GBP/JPY economic calendar blackouts & RSS sentiment scoring
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir)
+        now_ep = 1796500000
+        with open(tmp_path / "economic_calendar.csv", "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["event_id", "epoch", "currency", "impact", "title", "forecast", "previous", "actual"])
+            w.writerow([501, now_ep + 900, "JPY", "HIGH", "BoJ Policy Rate Decision", "0.50", "0.25", ""])
+            w.writerow([502, now_ep + 1200, "GBP", "HIGH", "BoE Official Bank Rate", "4.50", "4.75", ""])
+
+        news = MacroNewsEngine(bridge_dir=tmp_path, allow_network=False)
+        assert news.evaluate_symbol_news("USDJPY", now_epoch=now_ep).in_blackout is True
+        assert news.evaluate_symbol_news("EURJPY", now_epoch=now_ep).in_blackout is True
+        assert news.evaluate_symbol_news("GBPJPY", now_epoch=now_ep).in_blackout is True
+        assert news.evaluate_symbol_news("GBPUSD", now_epoch=now_ep).in_blackout is True
+        assert news.evaluate_symbol_news("EURUSD", now_epoch=now_ep).in_blackout is False
+
+        news.inject_headlines([MacroNewsEngine.score_headline("BoJ hikes rates as yen rallies sharply", source="FXStreet", published_epoch=now_ep - 600)])
+        assert news.evaluate_symbol_news("USDJPY", now_epoch=now_ep).asset_sentiment < -0.25
+        assert news.evaluate_symbol_news("EURJPY", now_epoch=now_ep).asset_sentiment < -0.25
+        assert news.evaluate_symbol_news("GBPJPY", now_epoch=now_ep).asset_sentiment < -0.25
+        briefing = news.format_news_briefing_html(now_epoch=now_ep)
+        for fin_sym in ("XAUUSD", "EURUSD", "US100", "USDJPY", "GBPUSD", "EURJPY", "GBPJPY"):
+            assert fin_sym in briefing
+
+        # 6. JPY Asian-session hours (03:00 UTC active for USDJPY, inactive for EURUSD) & S2 disabled
+        n_bars = 260
+        bar_end_03 = 1795575600  # 2026-11-25 03:00:00 UTC
+        epochs = [bar_end_03 - (n_bars - 1 - i) * 3600 for i in range(n_bars)]
+        uj_closes = np.linspace(150.0, 155.0, n_bars)
+        pd.DataFrame(
+            {"epoch": epochs, "open": uj_closes - 0.1, "high": uj_closes + 0.3, "low": uj_closes - 0.3, "close": uj_closes, "tick_volume": np.full(n_bars, 900)}
+        ).to_csv(tmp_path / "USDJPY_H1_candles.csv", index=False)
+        eu_closes = np.linspace(1.08, 1.10, n_bars)
+        pd.DataFrame(
+            {"epoch": epochs, "open": eu_closes - 0.0002, "high": eu_closes + 0.0006, "low": eu_closes - 0.0006, "close": eu_closes, "tick_volume": np.full(n_bars, 900)}
+        ).to_csv(tmp_path / "EURUSD_H1_candles.csv", index=False)
+
+        scanner = LiveH1Scanner(bridge_dir=tmp_path)
+        uj_cand = scanner.analyze_symbol("USDJPY", force_directional=False, enable_session_filter=True)
+        eu_cand = scanner.analyze_symbol("EURUSD", force_directional=False, enable_session_filter=True)
+        assert uj_cand.strategy_id != "OUTSIDE_ACTIVE_SESSION"
+        assert eu_cand.strategy_id == "OUTSIDE_ACTIVE_SESSION"
+        assert uj_cand.rule_votes.get("S2_Trend_Pullback", 0) == 0
+
+
 if __name__ == "__main__":
     test_data_validation_and_cleaning()
     test_randomness_audit_on_synthetic_martingale()
@@ -1148,4 +1241,5 @@ if __name__ == "__main__":
     test_v313_r75_sizing_guard_jd100_positive_tp_and_us100_session()
     test_v314_versioned_performance_report_and_digest_sync()
     test_v320_micro50_profile_isolation_min_lot_and_drawdown_guard()
-    print("ALL 25 UNIT TEST SUITES PASSED.")
+    test_v330_seven_financial_net_usd_jpy_caps_news_and_s2_disabled()
+    print("ALL 26 UNIT TEST SUITES PASSED.")

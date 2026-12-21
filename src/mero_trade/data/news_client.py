@@ -24,6 +24,10 @@ SYMBOL_CURRENCIES: Dict[str, Tuple[str, ...]] = {
     "EURUSD": ("USD", "EUR"),
     "XAUUSD": ("USD",),
     "US100": ("USD",),
+    "USDJPY": ("USD", "JPY"),
+    "GBPUSD": ("GBP", "USD"),
+    "EURJPY": ("EUR", "JPY"),
+    "GBPJPY": ("GBP", "JPY"),
 }
 
 WATCHED_CALENDAR_CURRENCIES = {"USD", "EUR", "GBP", "JPY"}
@@ -77,6 +81,45 @@ _USD_DOVISH_TERMS = (
 )
 _EUR_BULLISH_TERMS = ("ecb hawkish", "euro rallies", "eur gains", "eurozone beats")
 _EUR_BEARISH_TERMS = ("ecb cuts", "ecb dovish", "euro falls", "eur slides", "germany recession", "eurozone contracts")
+_GBP_BULLISH_TERMS = (
+    "boe hawkish",
+    "boe hikes",
+    "uk inflation rises",
+    "uk inflation beats",
+    "pound rallies",
+    "sterling rallies",
+    "gbp gains",
+    "uk gdp beats",
+)
+_GBP_BEARISH_TERMS = (
+    "boe cuts",
+    "boe dovish",
+    "uk inflation cools",
+    "pound falls",
+    "sterling falls",
+    "gbp slides",
+    "uk recession",
+    "uk gdp misses",
+)
+_JPY_BULLISH_TERMS = (
+    "boj hawkish",
+    "boj hikes",
+    "boj rate hike",
+    "yen rallies",
+    "jpy gains",
+    "yen surges",
+    "yen intervention",
+    "japan inflation rises",
+)
+_JPY_BEARISH_TERMS = (
+    "boj dovish",
+    "boj holds",
+    "yen falls",
+    "yen slides",
+    "jpy tumbles",
+    "yen weakens",
+    "japan recession",
+)
 _GOLD_BULLISH_TERMS = (
     "gold surges",
     "gold rallies",
@@ -118,6 +161,8 @@ class NewsHeadline:
     published_epoch: int
     usd_score: float = 0.0
     eur_score: float = 0.0
+    gbp_score: float = 0.0
+    jpy_score: float = 0.0
     gold_score: float = 0.0
     risk_score: float = 0.0
 
@@ -376,6 +421,8 @@ class MacroNewsEngine:
             published_epoch=int(published_epoch),
             usd_score=_score_phrase_balance(low, _USD_HAWKISH_TERMS, _USD_DOVISH_TERMS),
             eur_score=_score_phrase_balance(low, _EUR_BULLISH_TERMS, _EUR_BEARISH_TERMS),
+            gbp_score=_score_phrase_balance(low, _GBP_BULLISH_TERMS, _GBP_BEARISH_TERMS),
+            jpy_score=_score_phrase_balance(low, _JPY_BULLISH_TERMS, _JPY_BEARISH_TERMS),
             gold_score=_score_phrase_balance(low, _GOLD_BULLISH_TERMS, _GOLD_BEARISH_TERMS),
             risk_score=_score_phrase_balance(low, _RISK_ON_TERMS, _RISK_OFF_TERMS),
         )
@@ -489,11 +536,21 @@ class MacroNewsEngine:
         total_w = sum(w for w, _ in recent)
         usd_avg = sum(w * h.usd_score for w, h in recent) / total_w
         eur_avg = sum(w * h.eur_score for w, h in recent) / total_w
+        gbp_avg = sum(w * h.gbp_score for w, h in recent) / total_w
+        jpy_avg = sum(w * h.jpy_score for w, h in recent) / total_w
         gold_avg = sum(w * h.gold_score for w, h in recent) / total_w
         risk_avg = sum(w * h.risk_score for w, h in recent) / total_w
 
         if symbol == "EURUSD":
             raw_sent = eur_avg - usd_avg
+        elif symbol == "GBPUSD":
+            raw_sent = gbp_avg - usd_avg
+        elif symbol == "USDJPY":
+            raw_sent = usd_avg - jpy_avg
+        elif symbol == "EURJPY":
+            raw_sent = eur_avg - jpy_avg
+        elif symbol == "GBPJPY":
+            raw_sent = gbp_avg - jpy_avg
         elif symbol == "XAUUSD":
             raw_sent = gold_avg - 0.70 * usd_avg
         elif symbol == "US100":
@@ -511,7 +568,10 @@ class MacroNewsEngine:
 
         ranked = sorted(
             [h for _, h in recent],
-            key=lambda h: (abs(h.usd_score) + abs(h.eur_score) + abs(h.gold_score) + abs(h.risk_score), h.published_epoch),
+            key=lambda h: (
+                abs(h.usd_score) + abs(h.eur_score) + abs(h.gbp_score) + abs(h.jpy_score) + abs(h.gold_score) + abs(h.risk_score),
+                h.published_epoch,
+            ),
             reverse=True,
         )
         top_titles = [f"[{h.source}] {h.title}" for h in ranked[:3]]
@@ -610,8 +670,8 @@ class MacroNewsEngine:
         headlines = self.fetch_live_headlines(force_refresh=True)
 
         upcoming = [
-            ev for ev in events if ev.currency in ("USD", "EUR", "GBP") and 0 <= (ev.epoch - now) <= 24 * 3600
-        ][:6]
+            ev for ev in events if ev.currency in WATCHED_CALENDAR_CURRENCIES and 0 <= (ev.epoch - now) <= 24 * 3600
+        ][:8]
 
         lines = [
             "<b>📰 MERO TRADE MACRO NEWS &amp; CALENDAR BRIEFING</b>",
@@ -619,7 +679,7 @@ class MacroNewsEngine:
             f"<b>Calendar Source:</b> <code>{html.escape(self._calendar_source)}</code> "
             f"(Blackout: <code>-{self.blackout_before_min}m / +{self.blackout_after_min}m</code> on HIGH)",
             "",
-            "<b>📅 Next 24h USD/EUR/GBP Releases:</b>",
+            "<b>📅 Next 24h USD/EUR/GBP/JPY Releases:</b>",
         ]
         if upcoming:
             for ev in upcoming:
@@ -631,11 +691,11 @@ class MacroNewsEngine:
                     f"{html.escape(ev.title, quote=False)}"
                 )
         else:
-            lines.append("• <i>No upcoming High/Medium USD/EUR/GBP releases in the next 24h.</i>")
+            lines.append("• <i>No upcoming High/Medium USD/EUR/GBP/JPY releases in the next 24h.</i>")
 
         lines.append("")
         lines.append("<b>🧭 Financial Asset Macro Bias:</b>")
-        for sym in ("XAUUSD", "EURUSD", "US100"):
+        for sym in ("XAUUSD", "EURUSD", "US100", "USDJPY", "GBPUSD", "EURJPY", "GBPJPY"):
             assess = self.evaluate_symbol_news(sym, now_epoch=now)
             icon = "🟢" if assess.sentiment_label == "BULLISH" else ("🔴" if assess.sentiment_label == "BEARISH" else "⚪")
             blk = " | <b>BLACKOUT ACTIVE</b>" if assess.in_blackout else ""
@@ -654,11 +714,11 @@ class MacroNewsEngine:
             for hl in headlines[:4]:
                 lines.append(
                     f"• <code>[{html.escape(hl.source)}]</code> {html.escape(hl.title, quote=False)} "
-                    f"(<i>USD {hl.usd_score:+.2f} | XAU {hl.gold_score:+.2f}</i>)"
+                    f"(<i>USD {hl.usd_score:+.2f} | EUR {hl.eur_score:+.2f} | GBP {hl.gbp_score:+.2f} | JPY {hl.jpy_score:+.2f}</i>)"
                 )
         else:
             lines.append("• <i>No recent live macro RSS headlines loaded yet.</i>")
 
         lines.append("━━━━━━━━━━━━━━━━━━━━")
-        lines.append("<i>Note: News filters govern XAUUSD, EURUSD &amp; US100 only (Synthetics are RNG-exempt).</i>")
+        lines.append("<i>Note: News filters govern XAUUSD, EURUSD, US100, USDJPY, GBPUSD, EURJPY &amp; GBPJPY only (Synthetics are RNG-exempt).</i>")
         return "\n".join(lines)

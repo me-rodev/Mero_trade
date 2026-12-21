@@ -203,6 +203,18 @@ def generate_higher_timeframe_data(
         elif spec.symbol == "EURUSD":
             start_p = 1.0850
             vol_ann = 0.08
+        elif spec.symbol == "GBPUSD":
+            start_p = 1.2650
+            vol_ann = 0.09
+        elif spec.symbol == "USDJPY":
+            start_p = 154.0
+            vol_ann = 0.10
+        elif spec.symbol == "EURJPY":
+            start_p = 166.0
+            vol_ann = 0.10
+        elif spec.symbol == "GBPJPY":
+            start_p = 194.5
+            vol_ann = 0.11
         else:  # US100 (Nasdaq)
             start_p = 18_500.0
             vol_ann = 0.21
@@ -241,7 +253,7 @@ def generate_higher_timeframe_data(
         )
         sub_prices = start_p * np.exp(np.cumsum(sub_rets))
 
-        decimals = 5 if spec.symbol == "EURUSD" else 2
+        decimals = 5 if spec.symbol in ("EURUSD", "GBPUSD") else (3 if spec.symbol in ("USDJPY", "EURJPY", "GBPJPY") else 2)
         tick_epochs = (now_epoch - np.arange(total_steps - 1, -1, -1) * (tf_sec // steps_per_bar)).astype(int)
         df_ticks = pd.DataFrame(
             {
@@ -253,7 +265,7 @@ def generate_higher_timeframe_data(
             }
         )
 
-    decimals = 5 if spec.symbol == "EURUSD" else (2 if spec.pip_size >= 0.01 else 4)
+    decimals = 5 if spec.symbol in ("EURUSD", "GBPUSD") else (3 if spec.symbol in ("USDJPY", "EURJPY", "GBPJPY") else (2 if spec.pip_size >= 0.01 else 4))
     reshaped = sub_prices.reshape(n_candles, steps_per_bar)
     candle_epochs = (now_epoch - np.arange(n_candles - 1, -1, -1) * tf_sec).astype(int)
 

@@ -1,9 +1,9 @@
 //+------------------------------------------------------------------+
 //|                                            MeroTradeBridgeEA.mq5 |
-//| Mero Trade v3.13 Bridge, Trade Mgmt, Economic Calendar & Feedback|
+//| Mero Trade v3.14 Bridge, Trade Mgmt, Economic Calendar & Feedback|
 //+------------------------------------------------------------------+
 #property copyright "Mero Trade Quantitative Platform"
-#property version   "3.13"
+#property version   "3.14"
 #property strict
 
 #include <Trade\Trade.mqh>
@@ -38,6 +38,10 @@ string SymbolsToExport[] = {
    "XAUUSD",
    "EURUSD",
    "US100",
+   "USDJPY",
+   "GBPUSD",
+   "EURJPY",
+   "GBPJPY",
    "Volatility 10 Index",
    "Volatility 10 (1s) Index",
    "Volatility 25 Index",
@@ -66,6 +70,10 @@ string CanonicalNames[] = {
    "XAUUSD",
    "EURUSD",
    "US100",
+   "USDJPY",
+   "GBPUSD",
+   "EURJPY",
+   "GBPJPY",
    "R_10",
    "1HZ10V",
    "R_25",
@@ -478,7 +486,7 @@ void ManageOpenPositions()
       if(InpCloseFinancialBeforeWeekend)
       {
          string canonSym = ResolveCanonicalSymbol(sym);
-         if(canonSym == "EURUSD" || canonSym == "XAUUSD" || canonSym == "US100")
+         if(canonSym == "EURUSD" || canonSym == "XAUUSD" || canonSym == "US100" || canonSym == "USDJPY" || canonSym == "GBPUSD" || canonSym == "EURJPY" || canonSym == "GBPJPY")
          {
             MqlDateTime gmtDt;
             TimeToStruct(TimeGMT(), gmtDt);
@@ -837,7 +845,7 @@ int OnInit()
    ExportClosedTrades();
    ExportEconomicCalendar();
    EventSetTimer(InpTimerSeconds);
-   Print("MeroTradeBridgeEA v3.13 initialized (", ExtBridgeFolder, "). 25 symbols, BE/Trailing/36h-BarStop, live specs, Calendar & feedback active.");
+   Print("MeroTradeBridgeEA v3.14 initialized (", ExtBridgeFolder, "). 29 symbols, BE/Trailing/36h-BarStop, live specs, Calendar & feedback active.");
    return(INIT_SUCCEEDED);
 }
 
