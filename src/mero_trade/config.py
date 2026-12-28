@@ -13,7 +13,7 @@ REPORTS_DIR = PROJECT_ROOT / "reports"
 MT5_BRIDGE_DIR = DATA_DIR / "mt5_bridge"
 ENV_FILE_PATH = PROJECT_ROOT / ".env"
 
-APP_VERSION: str = "v3.3.0"
+APP_VERSION: str = "v3.3.1"
 
 # Chronological release epoch boundaries (UTC) for retroactive version attribution
 VERSION_RELEASE_TIMELINE: Tuple[Tuple[str, int], ...] = (
@@ -23,6 +23,7 @@ VERSION_RELEASE_TIMELINE: Tuple[Tuple[str, int], ...] = (
     ("v3.1.3", 1796146093),         # R_75 sizing fix, JD100 TP fix & 15-market watchlist (Dec 1, 2026)
     ("v3.1.4", 1796358836),         # Version-attributed performance & MT5-synced digest (Dec 4, 2026)
     ("v3.2.0", 1796459835),         # Isolated micro50 profile (Dec 5, 2026)
+    ("v3.3.0", 1797831059),         # 7 financial pairs, net-USD/JPY caps & S2 disabled (Dec 21, 2026)
 )
 
 
@@ -610,6 +611,7 @@ class RiskConfig:
     news_sentiment_veto_threshold: float = 0.45
     force_min_lot: bool = False  # Lock sizing strictly to broker min_lot (for $50 micro accounts)
     require_a_plus_only: bool = False  # Restrict entries to AI-confirmed A_PLUS setups only
+    ai_only_symbols: Tuple[str, ...] = ("XAUUSD",)  # Require AI confirmation (A_PLUS or AI_TripleBarrier_H1) on listed symbols
 
 
 @dataclass(frozen=True)

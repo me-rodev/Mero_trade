@@ -240,6 +240,19 @@ class RiskManager:
                 f"REJECTED: Profile requires A_PLUS (AI-confirmed) setups only (got {signal.conviction_tier}).",
             )
 
+        if signal.symbol in self.config.ai_only_symbols:
+            is_ai_confirmed = (
+                signal.conviction_tier == "A_PLUS"
+                or signal.strategy_id == "AI_TripleBarrier_H1"
+                or "_AI_" in signal.strategy_id
+            )
+            if not is_ai_confirmed:
+                return self._reject(
+                    mode,
+                    signal,
+                    f"REJECTED: {signal.symbol} requires AI-confirmed setup (A_PLUS or AI_TripleBarrier_H1; got {signal.strategy_id}/{signal.conviction_tier}).",
+                )
+
         # 8. Stop distance validation & live spread spike check
         stop_dist = abs(signal.entry_price - signal.stop_loss)
         if stop_dist <= 0:

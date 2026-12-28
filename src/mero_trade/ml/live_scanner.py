@@ -653,6 +653,11 @@ class LiveH1Scanner:
                     strategy_id = f"{cand_rule}_AI_H1"
                     conviction_tier = "A_PLUS"
                     confidence = round(min(0.75, max(0.58, 0.52 + max(own_ev, 0.0) * 0.25)), 4)
+                elif symbol in self.risk_config.ai_only_symbols:
+                    direction = 0
+                    strategy_id = "AI_CONFIRMATION_REQUIRED"
+                    conviction_tier = "NONE"
+                    notes = f"{notes} | Blocked raw {cand_rule}_H1 ({symbol} requires AI confirmation)."
                 else:
                     direction = cand_dir
                     strategy_id = f"{cand_rule}_H1"

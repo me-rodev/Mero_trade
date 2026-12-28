@@ -4,9 +4,9 @@ Quantitative market research, walk-forward AI signal engine, interactive Telegra
 - **Macro Financial & Commodity Markets (`7` pairs, `H1` / `H4`)**: Gold (`XAUUSD`), `EURUSD`, `US100`, `USDJPY`, `GBPUSD`, `EURJPY`, and `GBPJPY`
 - **Deriv Synthetic Indices (`9` active in `DEFAULT_LIVE_PORTFOLIO`, `22` supported specs)**: Volatility `10 / 25 (1s) / 50 / 75 (1s) / 100` (`R_10`, `1HZ10V`, `1HZ25V`, `R_50`, `1HZ50V`, `1HZ75V`, `R_100`, `1HZ100V`) and `BOOM500`
 
-## Architecture (v3.3.0)
+## Architecture (v3.3.1)
 
-- `src/mero_trade/config.py`: `APP_VERSION` (`v3.3.0`), `VERSION_RELEASE_TIMELINE` / `infer_release_version`, isolated `AccountProfile` registry (`demo` 16-market profile vs `micro50` `$50` min-lot Volatility profile on `1HZ75V`/`R_50`/`R_10`), 29 supported specs (`ALL_INSTRUMENTS`), net-directional `USD_DIRECTIONAL_EXPOSURE` & `JPY_DIRECTIONAL_EXPOSURE` (`max 2` each), session windows (`FINANCIAL 07–17 UTC`, `US100 12–20 UTC`, `JPY 00–17 UTC`), `max_open_positions=20` (`max_synthetic_open_positions=13` reserving all 7 financial slots), `enable_s2_pullback=False`, and `require_a_plus_only=False` on Demo.
+- `src/mero_trade/config.py`: `APP_VERSION` (`v3.3.1`), `VERSION_RELEASE_TIMELINE` / `infer_release_version`, isolated `AccountProfile` registry (`demo` 16-market profile vs `micro50` `$50` min-lot Volatility profile on `1HZ75V`/`R_50`/`R_10`), 29 supported specs (`ALL_INSTRUMENTS`), net-directional `USD_DIRECTIONAL_EXPOSURE` & `JPY_DIRECTIONAL_EXPOSURE` (`max 2` each), session windows (`FINANCIAL 07–17 UTC`, `US100 12–20 UTC`, `JPY 00–17 UTC`), `max_open_positions=20` (`max_synthetic_open_positions=13` reserving all 7 financial slots), `enable_s2_pullback=False`, `require_a_plus_only=False` on Demo, and `ai_only_symbols=("XAUUSD",)` (AI-confirmed `A_PLUS` or `AI_TripleBarrier_H1` setups only on Gold).
 - `scripts/MeroTradeBridgeEA.mq5` (v3.14) & `src/mero_trade/data/mt5_client.py`: Zero-password Deriv MT5 Desktop Bridge exporting all **29 symbols** with configurable `InpBridgeFolder` (`mero_trade` or `mero_trade_micro50`), native USD/EUR/GBP/JPY economic calendar export, `+1.0R` BE, `+1.3R` trailing stop, `36`-bar weekend-immune time-stop, and optional Friday weekend-flatten across all 7 financial pairs.
 - `src/mero_trade/data/news_client.py`: **2-Layer Macro News & Economic Calendar Engine** enforcing `-45m / +30m` High-Impact release blackout windows and deterministic RSS macro headline sentiment scoring across **USD, EUR, GBP, and JPY** for all 7 financial markets.
 - `src/mero_trade/ml/live_scanner.py` & `pipeline.py`: Multi-timeframe **`H4 + H1` fast-cached scanner** shared identically across profiles with `S2_Trend_Pullback` disabled, JPY Asian+London+NY session coverage (`00:00–17:00 UTC`), live `symbol_specs.csv` spread-aware SL/positive-TP guards, `26` causal features, validation-calibrated **Triple-Barrier** ensembles (`PlattCalibrator`), and a hard `ROC-AUC >= 0.54` admission gate.
@@ -17,7 +17,7 @@ Quantitative market research, walk-forward AI signal engine, interactive Telegra
 ## Quick Start
 
 ```powershell
-# 1. Run all 26 unit test suites
+# 1. Run all 27 unit test suites
 $env:PYTHONPATH="src"; .\.venv\Scripts\python.exe tests\test_pipeline.py
 
 # 2. Run Higher-Timeframe (H1) Multi-Asset Audit + MT5 & Telegram Demo Verification

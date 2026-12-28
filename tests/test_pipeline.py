@@ -178,7 +178,7 @@ def test_five_simultaneous_positions_and_per_order_queue() -> None:
         # Open 20 distinct positions (7 Financial + 13 non-Jump Synthetics) in STANDARD tier ($18 each = $360 < $400 heat)
         twenty_signals = [
             TradeSignal("EURUSD", 1, 1.0850, 1.0825, 1.0900, 0.58, "S1_H1", conviction_tier="STANDARD"),
-            TradeSignal("XAUUSD", 1, 2650.0, 2635.0, 2680.0, 0.59, "S1_H1", conviction_tier="STANDARD"),
+            TradeSignal("XAUUSD", 1, 2650.0, 2635.0, 2680.0, 0.59, "AI_TripleBarrier_H1", conviction_tier="STANDARD"),
             TradeSignal("US100", -1, 18500.0, 18600.0, 18300.0, 0.58, "S1_H1", conviction_tier="STANDARD"),
             TradeSignal("GBPUSD", -1, 1.2650, 1.2680, 1.2590, 0.58, "S1_H1", conviction_tier="STANDARD"),
             TradeSignal("USDJPY", 1, 154.00, 153.50, 155.00, 0.58, "S1_H1", conviction_tier="STANDARD"),
@@ -1215,6 +1215,105 @@ def test_v330_seven_financial_net_usd_jpy_caps_news_and_s2_disabled() -> None:
         assert uj_cand.rule_votes.get("S2_Trend_Pullback", 0) == 0
 
 
+def test_v331_xauusd_ai_only_enforcement() -> None:
+    assert APP_VERSION == "v3.3.1"
+    rm = RiskManager()
+    assert rm.config.ai_only_symbols == ("XAUUSD",)
+
+    state = AccountState(10000.0, 10000.0, 10000.0, 10000.0)
+    # Raw rule breakout on XAUUSD must be rejected
+    xau_raw = rm.evaluate_signal(
+        TradeSignal("XAUUSD", 1, 3650.0, 3630.0, 3690.0, 0.55, "S1_Trend_Breakout_H1", conviction_tier="STANDARD"),
+        state,
+    )
+    assert xau_raw.approved is False and "requires AI-confirmed setup" in xau_raw.reason
+
+    # AI-confirmed A_PLUS and AI_TripleBarrier_H1 setups on XAUUSD must still be approved
+    xau_aplus = rm.evaluate_signal(
+        TradeSignal("XAUUSD", 1, 3650.0, 3630.0, 3690.0, 0.62, "S1_Trend_Breakout_AI_H1", conviction_tier="A_PLUS"),
+        state,
+    )
+    assert xau_aplus.approved is True
+
+    xau_tb = rm.evaluate_signal(
+        TradeSignal("XAUUSD", 1, 3650.0, 3630.0, 3690.0, 0.58, "AI_TripleBarrier_H1", conviction_tier="STANDARD"),
+        state,
+    )
+    assert xau_tb.approved is True
+
+    # Other financial and synthetic symbols keep allowing STANDARD raw strategies
+    assert rm.evaluate_signal(
+        TradeSignal("EURUSD", 1, 1.0850, 1.0825, 1.0900, 0.55, "S1_Trend_Breakout_H1", conviction_tier="STANDARD"),
+        state,
+    ).approved is True
+    assert rm.evaluate_signal(
+        TradeSignal("USDJPY", 1, 154.00, 153.50, 155.00, 0.55, "S1_Trend_Breakout_H1", conviction_tier="STANDARD"),
+        state,
+    ).approved is True
+    assert rm.evaluate_signal(
+        TradeSignal("1HZ75V", -1, 2900.0, 2950.0, 2800.0, 0.55, "S5_Streak_Spike_Catcher_H1", conviction_tier="STANDARD"),
+        state,
+    ).approved is True
+    assert rm.evaluate_signal(
+        TradeSignal("R_10", 1, 4980.0, 4968.0, 5004.0, 0.55, "S5_Streak_Spike_Catcher_H1", conviction_tier="STANDARD"),
+        state,
+    ).approved is True
+
+    # LiveH1Scanner must intercept raw S1 breakout on XAUUSD when AI gate is closed, while EURUSD still emits S1_Trend_Breakout_H1
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir)
+        n_bars = 260
+        bar_end_10 = 1795600800  # 2026-11-25 10:00:00 UTC
+        epochs = [bar_end_10 - (n_bars - 1 - i) * 3600 for i in range(n_bars)]
+        # Mild upward drift followed by strong final rally -> ADX >= 0.20, z_ma_20 > 1.0, z_ma_50 > 0.0, H4_BULL
+        base = np.linspace(3500.0, 3550.0, n_bars)
+        accel = np.zeros(n_bars)
+        accel[-30:] = np.linspace(0.0, 65.0, 30)
+        xau_closes = base + accel
+        pd.DataFrame(
+            {
+                "epoch": epochs,
+                "open": xau_closes - 2.0,
+                "high": xau_closes + 5.0,
+                "low": xau_closes - 5.0,
+                "close": xau_closes,
+                "tick_volume": np.full(n_bars, 1200),
+            }
+        ).to_csv(tmp_path / "XAUUSD_H1_candles.csv", index=False)
+
+        eu_base = np.linspace(1.0700, 1.0800, n_bars)
+        eu_accel = np.zeros(n_bars)
+        eu_accel[-30:] = np.linspace(0.0, 0.0150, 30)
+        eu_closes = eu_base + eu_accel
+        pd.DataFrame(
+            {
+                "epoch": epochs,
+                "open": eu_closes - 0.0003,
+                "high": eu_closes + 0.0008,
+                "low": eu_closes - 0.0008,
+                "close": eu_closes,
+                "tick_volume": np.full(n_bars, 1200),
+            }
+        ).to_csv(tmp_path / "EURUSD_H1_candles.csv", index=False)
+
+        scanner = LiveH1Scanner(bridge_dir=tmp_path)
+        _ = scanner.analyze_symbol("XAUUSD", force_directional=False, enable_session_filter=False)
+        _ = scanner.analyze_symbol("EURUSD", force_directional=False, enable_session_filter=False)
+        scanner._model_cache["XAUUSD"]["ai_gate_passed"] = False
+        scanner._model_cache["EURUSD"]["ai_gate_passed"] = False
+        scanner._analysis_cache.clear()
+
+        xau_cand = scanner.analyze_symbol("XAUUSD", force_directional=False, enable_session_filter=False)
+        assert xau_cand.rule_votes.get("S1_Trend_Breakout", 0) == 1
+        assert xau_cand.direction == 0
+        assert xau_cand.strategy_id == "AI_CONFIRMATION_REQUIRED"
+
+        eu_cand = scanner.analyze_symbol("EURUSD", force_directional=False, enable_session_filter=False)
+        assert eu_cand.rule_votes.get("S1_Trend_Breakout", 0) == 1
+        assert eu_cand.direction == 1
+        assert eu_cand.strategy_id == "S1_Trend_Breakout_H1"
+
+
 if __name__ == "__main__":
     test_data_validation_and_cleaning()
     test_randomness_audit_on_synthetic_martingale()
@@ -1242,4 +1341,5 @@ if __name__ == "__main__":
     test_v314_versioned_performance_report_and_digest_sync()
     test_v320_micro50_profile_isolation_min_lot_and_drawdown_guard()
     test_v330_seven_financial_net_usd_jpy_caps_news_and_s2_disabled()
-    print("ALL 26 UNIT TEST SUITES PASSED.")
+    test_v331_xauusd_ai_only_enforcement()
+    print("ALL 27 UNIT TEST SUITES PASSED.")
